@@ -97,6 +97,94 @@ EARLY_STOP = {
 }
 
 
+IPOPT_INF = 1e19    # compas_cra's (IPOPT's) "no bound"
+
+
+class _QPResult(object):
+    """The parts of compas_cra's NLPResult that _solve uses."""
+
+    def __init__(self, x, status, message, iterations, success):
+        self.x, self.status, self.status_message = x, status, message
+        self.iterations, self.success, self.backend = iterations, success, "clarabel"
+
+
+def _solve_qp_clarabel(problem):
+    """Solve compas_cra's RBE problem (an NLPProblem that is a convex QP:
+    constant Hessian, linear constraints) with Clarabel, a convex
+    interior-point solver.
+
+    IPOPT solves the same QP as a general nonlinear program.  When a wall
+    needs tension, the 1e6 weight on the tension variables against 1 on
+    compression and friction badly scales the problem for it: hundreds to
+    thousands of iterations (or Maximum_Iterations_Exceeded) where a wall
+    without tension takes ~20.  Clarabel reaches the same optimum in ~30-40
+    iterations either way (e.g. 0.4 s on a 277-brick wall that timed IPOPT
+    out at 300 s).
+
+    The QP is read off the problem's own callbacks, so it is exactly the
+    problem IPOPT would get.  Returns (_QPResult or None, note): None when
+    Clarabel is not installed or gives no verified solution (the caller then
+    uses IPOPT); note says why.
+    """
+    try:
+        import clarabel
+    except ImportError:
+        return None, "clarabel not installed"
+    import numpy as np
+    import scipy.sparse as sp
+
+    n, m = problem.n, problem.m
+    zero = np.zeros(n)
+    # objective 1/2 x'Hx + q'x: Hessian of a quadratic (lower triangle, sums
+    # duplicates), q = gradient at 0
+    hv = problem.hessian(zero, 1.0, np.zeros(m))
+    H = sp.coo_matrix((hv, (problem.hess_rows, problem.hess_cols)), shape=(n, n)).tocsr()
+    H = H + sp.triu(H.T, k=1)                  # lower triangle -> upper for Clarabel
+    P = sp.triu(H).tocsc()
+    q = np.asarray(problem.gradient(zero), dtype=float)
+    # constraints g(x) = Jx + g0
+    J = sp.coo_matrix((problem.jacobian(zero), (problem.jac_rows, problem.jac_cols)),
+                      shape=(m, n)).tocsr()
+    g0 = np.asarray(problem.constraints(zero), dtype=float)
+    gl, gu = problem.g_l - g0, problem.g_u - g0
+
+    def bounded(v):
+        # compas_cra writes "no bound" as +-1e19 (IPOPT's convention,
+        # nlp_upper/lower_bound_inf), not inf: kept as rows, such bounds
+        # would swamp the problem's scaling
+        return np.abs(v) < IPOPT_INF
+
+    eq = np.flatnonzero(problem.g_l == problem.g_u)
+    up = np.flatnonzero((problem.g_l != problem.g_u) & bounded(problem.g_u))
+    lo = np.flatnonzero((problem.g_l != problem.g_u) & bounded(problem.g_l))
+    I = sp.identity(n, format="csr")
+    xl, xu = np.flatnonzero(bounded(problem.x_l)), np.flatnonzero(bounded(problem.x_u))
+    # Clarabel: Ax + s = b, s in cones (zero cone = equalities, then s >= 0)
+    A = sp.vstack([J[eq], J[up], -J[lo], -I[xl], I[xu]]).tocsc()
+    b = np.concatenate([gu[eq], gu[up], -gl[lo], -problem.x_l[xl], problem.x_u[xu]])
+    cones = [clarabel.ZeroConeT(len(eq)), clarabel.NonnegativeConeT(A.shape[0] - len(eq))]
+    settings = clarabel.DefaultSettings()
+    settings.verbose = False
+    sol = clarabel.DefaultSolver(P, q, A, b, cones, settings).solve()
+    status = str(sol.status)
+    if not status.endswith("Solved"):           # Solved or AlmostSolved
+        return None, "clarabel {} after {} iterations".format(status, sol.iterations)
+    x = np.array(sol.x)
+    # accept only a solution that satisfies the problem's own constraints,
+    # to IPOPT's default constr_viol_tol (1e-4) relative to the loads
+    # (Clarabel reports AlmostSolved when it stops a little short of its own,
+    # tighter, tolerances)
+    g = problem.constraints(x)
+    scale = max(1.0, float(np.abs(problem.g_u[eq]).max()) if len(eq) else 1.0)
+    excess = np.concatenate([np.abs(g[eq] - problem.g_u[eq]), g[up] - problem.g_u[up],
+                             problem.g_l[lo] - g[lo], problem.x_l[xl] - x[xl],
+                             x[xu] - problem.x_u[xu], [0.0]])
+    if excess.max() > 1e-4 * scale:
+        return None, "clarabel {}: constraint violation {:.2e} (loads {:.2e})".format(
+            status, excess.max(), scale)
+    return _QPResult(x, status, "clarabel " + status, sol.iterations, True), None
+
+
 def _solve(frames, dims, supports, p, contacts=None, massless=()):
     """Build the compas_cra assembly and run the penalty solve.
 
@@ -197,9 +285,15 @@ def _solve(frames, dims, supports, p, contacts=None, massless=()):
                 values[selected] -= 1e-4
                 return values
             problem.constraints, problem.jacobian = constraints, jacobian
-        result = solve_nlp(problem, backend="native", options=opts)
+        result, fallback = None, None
+        if p.get("solver") == "rbe" and p.get("rbe_backend", "clarabel") == "clarabel":
+            result, fallback = _solve_qp_clarabel(problem)
+        if result is None:
+            result = solve_nlp(problem, backend="native", options=opts)
     solver = {"status": result.status, "message": result.status_message,
-              "iterations": result.iterations}
+              "iterations": result.iterations, "backend": getattr(result, "backend", "ipopt")}
+    if fallback:
+        solver["fallback"] = fallback
     if not result.success:
         return {"state": "failed", "n_interfaces": n_itf, "solver": solver,
                 "error": "solve failed: {} ({})".format(result.status, result.status_message)}
@@ -281,7 +375,7 @@ def run_cra(wall, nodes=None, held=(), allow=None):
         frames.append([[c * MM for c in o], x, y])
     dims = [(wall.W * MM, b.length * MM, (wall.H + p["mortar_t"]) * MM) for b in nodes]
     supports = [n for n, b in enumerate(nodes) if b.k == 0 or b in held]
-    keys = ("nmax", "tmax", "amin", "mu", "density", "solver")
+    keys = ("nmax", "tmax", "amin", "mu", "density", "solver", "rbe_backend")
     args = (frames, dims, supports, {k: p[k] for k in keys})
     if hasattr(wall, "cra_contacts"):
         contacts = wall.cra_contacts(nodes)

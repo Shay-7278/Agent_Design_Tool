@@ -45,30 +45,86 @@ def effective_opening(o, p, n_courses):
             "effective_height_mm": (high-low)*pitch}
 
 
-def fit_interval(lo, hi, k, p, allow_custom=True, minimum=50):
+def fit_interval(lo, hi, k, p, allow_custom=True, minimum=50, below=None, wall_ends=(False, False)):
     """Fit the interval before instantiating bricks; prefer full/half pieces.
 
 All interior pieces are full length. Custom pieces are confined to interval
-ends. Candidate layouts share a global course parity/phase preference.
+ends.
+
+below: sorted arc positions on this course of the head joints of the course
+below (None or empty for course 0). With joints below, the layout is chosen
+for the bond first: fewest straight joints (a joint within brickL/4 of a joint
+below), then fewest custom pieces at a free wall end, then fewest custom
+pieces, then the closest to a half bond. Without them, a course parity/phase
+from s = 0 is used as the bond preference.
+
+wall_ends: (start, end) True where the region ends at the free end of the
+wall rather than at the opening; cut pieces are preferred at the opening.
 """
     span, L = hi-lo, p["brickL"]
     if span < minimum-1e-6 and abs(span-L/2)>1e-5:
         raise ValueError(f"Placement region {span:.1f} mm is shorter than the minimum piece {minimum:g} mm")
+    below = sorted(below) if below else []
     best = None
     def offer(lens, gap):
         nonlocal best
         if any((x < minimum-1e-6 and abs(x-L/2)>1e-5) or x > L+1e-6 for x in lens): return
-        custom = sum(min(abs(x-L), abs(x-L/2)) > 1e-5 for x in lens)
+        if not p["min_head"]-1e-6 <= gap <= p["max_head"]+1e-6 and len(lens) > 1: return
+        cut = [min(abs(x-L), abs(x-L/2)) > 1e-5 for x in lens]
+        custom = sum(cut)
         if custom and not allow_custom: return
-        cur, pieces = lo, []
+        end_cut = (wall_ends[0] and cut[0]) + (wall_ends[1] and cut[-1])
+        cur, pieces, joints = lo, [], []
         for ln in lens:
             pieces.append((cur+ln/2, ln))
             cur += ln+gap
-        pitch = L+p["head_joint"]
-        phase = (p["offset_distance"] if k % 2 else 0) + L/2
-        bond = sum(abs((s-phase+pitch/2) % pitch-pitch/2) for s, _ in pieces)/len(pieces)
-        score = (custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
+            joints.append(cur-gap/2)
+        joints.pop()
+        if below:
+            # distance of each joint to the nearest joint below; a half bond
+            # puts it (brickL + joint)/2 away, a straight joint near 0
+            half = (L+gap)/2
+            dist = [min(abs(j-t) for t in below) for j in joints]
+            straight = sum(d < L/4 for d in dist)
+            bond = sum(max(0., half-d) for d in dist)/len(dist) if dist else 0.
+            score = (straight, end_cut, custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
+        else:
+            pitch = L+p["head_joint"]
+            phase = (p["offset_distance"] if k % 2 else 0) + L/2
+            bond = sum(abs((s-phase+pitch/2) % pitch-pitch/2) for s, _ in pieces)/len(pieces)
+            score = (0, 0, custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
         if best is None or score < best[0]: best = (score, pieces, gap)
+    if allow_custom and below:
+        # Bond-following layouts: a full brick centred over each joint below
+        # (the plain wall's place_bond rule), full bricks at the same pitch
+        # through the region, and a closer at each end of the region.  The
+        # joint is tried across [min_head, max_head] so that a standard piece
+        # can land at a free wall end.
+        steps = 8
+        gaps = [p["min_head"]+(p["max_head"]-p["min_head"])*i/steps for i in range(steps+1)]
+        for gap in [p["head_joint"]]+gaps:
+            pitch = L+gap
+            for t in below:
+                first = (t-L/2-lo-gap) % pitch   # length of the piece before the bond run
+                # exact alignment, or the nearest legal first piece (a bond
+                # brick slightly off centre beats a straight joint)
+                options = {first, first+pitch, min(first, L), L/2}
+                if 1e-6 < first < minimum: options |= {0., minimum}
+                for a in sorted(options):
+                    if a > L+1e-6 or (1e-6 < a < minimum-1e-6 and abs(a-L/2) > 1e-5): continue
+                    if a < 1e-6:                  # bond brick flush with the region start
+                        head = []
+                        rest = span
+                    else:
+                        head = [a]
+                        rest = span-a-gap
+                    # mid full bricks, each followed by a joint, then a closer
+                    # that ends exactly at the region end
+                    m = int(rest/pitch)
+                    for mid in (m, m-1):
+                        tail = rest-mid*pitch
+                        if mid >= 0 and tail > 1e-6:
+                            offer(head+[L]*mid+[tail], gap)
     if span <= L+1e-6: offer([span], 0)
     for n in range(2, int(span/(L+p["min_head"]))+4):
         for a in (L, L/2):
@@ -189,7 +245,25 @@ class OpeningWall(Wall):
         if self.opening_setup: return
         raise ValueError("Opening layouts must be regenerated by regions")
 
-    def fit_region(self, a, b, k, o):
+    def joints_below(self, k):
+        """Head joints of course k - 1 as arc positions on course k: the
+        midpoint between neighbouring brick ends, projected onto the course
+        line (as Wall.place_bond).  The gap across the opening and the
+        concealed lintel are not joints."""
+        if k == 0: return []
+        row = sorted([c for c in self.courses[k-1] if self.kinds[c] != "lintel"], key=lambda c: c.s)
+        out = []
+        for c, d in zip(row, row[1:]):
+            if self.regions[c][0] != self.regions[d][0]: continue
+            cx, cy, ctx, cty = self.pose(c)[:4]
+            dx, dy, dtx, dty = self.pose(d)[:4]
+            mid = ((cx+ctx*c.length/2+dx-dtx*d.length/2)/2, (cy+cty*c.length/2+dy-dty*d.length/2)/2)
+            s = self.paths[k].nearest(mid)[0]
+            if 1e-6 < s < self.paths[k].length-1e-6: out.append(s)
+        return sorted(out)
+
+    def fit_region(self, a, b, k, o, below=None):
+        ends = (a <= 1e-6, b >= self.paths[k].length-1e-6)   # free wall ends
         """fit_interval spaces pieces by arc length along the course line; on
         the inside of a curve the real gap between the rectangular footprints
         is smaller.  Refit with a larger minimum joint until the real gaps
@@ -198,7 +272,7 @@ class OpeningWall(Wall):
         best = None
         for _ in range(6):
             try:
-                pieces, gap = fit_interval(a, b, k, p, o["allow_custom"], o["min_piece_mm"])
+                pieces, gap = fit_interval(a, b, k, p, o["allow_custom"], o["min_piece_mm"], below, ends)
             except ValueError:
                 if best is None:
                     raise
@@ -231,10 +305,11 @@ class OpeningWall(Wall):
             elif k == o["head_course"] and o["lintel"]:
                 a, b = lo-o["bearing_mm"], hi+o["bearing_mm"]
                 lintel = (a, b)
+            below = self.joints_below(k)
             self.courses[k] = []
             gaps = []
             for region, (a, b) in enumerate(available):
-                pieces, gap = self.fit_region(a, b, k, o)
+                pieces, gap = self.fit_region(a, b, k, o, below)
                 gaps.append(gap)
                 for s, length in pieces:
                     brick = Brick(k, len(self.courses[k]), s, length)
@@ -422,7 +497,9 @@ def run_opening_check(job, use_cra=True):
             step["solver_error"] = cra.get("error")
             step["solver_diagnostics"] = cra.get("solver")
             step["failed_interfaces"] = sum(bool(i["fails"]) for i in cra["interfaces"])
-            result["log"].append(f"iteration {iteration}: L0 passed; {p['solver']} {cra['state']}, {step['failed_interfaces']} failing interfaces")
+            sol = cra.get("solver") or {}
+            result["log"].append(f"iteration {iteration}: L0 passed; {p['solver']} {cra['state']} in {time.time()-t:.1f} s, {step['failed_interfaces']} failing interfaces"
+                                 + (f"; {sol.get('backend', 'ipopt')} {sol['status']} after {sol['iterations']} iterations" if sol else ""))
             l1_ok = cra["state"] == "solved" and step["failed_interfaces"] == 0
             if l1_ok:
                 result["log"].append("L1 passed with explicit concealed-lintel load paths")

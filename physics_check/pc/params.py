@@ -35,6 +35,9 @@ DEFAULTS = {
     "amin": 1e-4,              # CRA minimum interface area [m2]
     "cra_timeout": 300.0,      # time limit per CRA solve [s]; 0 = no limit
     "solver": "rbe",           # L1 solver: "rbe" (Eq. 6, faster) or "cra_penalty" (Eq. 14)
+    "rbe_backend": "clarabel", # rbe only: "clarabel" (convex QP solver; fast also when the wall
+                               # needs tension) or "ipopt" (compas_cra default).  Falls back to
+                               # ipopt when the clarabel package is not installed
     "qp_trust": 20.0,          # QP L0 repair: starting largest move per round [mm]
                                # (grows up to 4x after good rounds, halves after bad ones)
     "qp_max_iter": 50,         # QP L0 repair: rounds per call
@@ -103,6 +106,9 @@ def resolve_params(given):
     for k in ("offset_distance", "max_overhang", "max_move"):
         p[k] = float(p[k])
     p["solver"] = str(p["solver"]).strip().lower()
+    p["rbe_backend"] = str(p["rbe_backend"]).strip().lower()
+    if p["rbe_backend"] not in ("clarabel", "ipopt"):
+        raise ValueError("rbe_backend must be clarabel or ipopt, got {!r}".format(p["rbe_backend"]))
     if p["solver"] not in SOLVERS:
         raise ValueError("solver must be one of {}, got {!r}".format(", ".join(SOLVERS), p["solver"]))
     return p

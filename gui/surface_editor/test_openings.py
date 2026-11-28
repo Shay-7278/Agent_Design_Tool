@@ -32,7 +32,7 @@ class OpeningTests(unittest.TestCase):
         r = run_opening_check(json.loads(fixture.read_text()), False)
         self.assertIsNone(r["fatal"])
         self.assertTrue(r["l0_pass"])
-        self.assertEqual(len(r["bricks"]), 322)
+        self.assertEqual(len(r["bricks"]), 320)
         self.assertGreater(len(r["boundary_adjustments"]), 0)
         self.assertFalse(any("opening_boundary" in b["l0_fail"] for b in r["bricks"]))
         self.assertTrue(all(b["length"] >= 50 for b in r["bricks"] if b["kind"] == "custom"))
@@ -61,6 +61,36 @@ class OpeningTests(unittest.TestCase):
         pieces, gap = fit_interval(0, 600, 0, p)
         self.assertEqual([ln for _, ln in pieces], [190]*3)
         self.assertEqual(gap, 15)
+
+    def test_jamb_region_is_bonded_to_the_course_below(self):
+        # A jamb region whose span fits half + 4 full + half without cuts:
+        # ranking cut pieces before bond gave every course this layout
+        # (stack bond up the jamb).  The course above must stagger instead.
+        p = resolve_params({})
+        L, span = p["brickL"], 1057.
+        lower, g0 = fit_interval(0, span, 7, p, True, 50, None, (True, False))
+        below = [s+ln/2+g0/2 for s, ln in lower[:-1]]
+        pieces, gap = fit_interval(0, span, 8, p, True, 50, below, (True, False))
+        joints = [s+ln/2+gap/2 for s, ln in pieces[:-1]]
+        self.assertGreaterEqual(min(min(abs(j-t) for t in below) for j in joints), L/4)
+        self.assertAlmostEqual(pieces[0][0]-pieces[0][1]/2, 0)
+        self.assertAlmostEqual(pieces[-1][0]+pieces[-1][1]/2, span)
+
+    def test_curved_opening_courses_keep_running_bond(self):
+        fixture = Path(__file__).with_name("fixtures") / "curved_opening_job.json"
+        j = json.loads(fixture.read_text())
+        from physics_check.pc.fit import fit_sections
+        p = resolve_params(j.get("params", {}))
+        paths = fit_sections([(s["points"], s.get("closed", False)) for s in j["sections"]], p)[0]
+        wall = OpeningWall(paths, 0., p, j["openings"])
+        for k in range(1, len(paths)):
+            below = wall.joints_below(k)      # course k-1 joints, on course k
+            row = sorted([b for b in wall.courses[k] if wall.kinds[b] != "lintel"], key=lambda b: b.s)
+            joints = [(a.s+a.length/2+b.s-b.length/2)/2 for a, b in zip(row, row[1:])
+                      if wall.regions[a][0] == wall.regions[b][0]]
+            for jt in joints:
+                with self.subTest(course=k, joint=round(jt)):
+                    self.assertGreaterEqual(min(abs(jt-t) for t in below), p["brickL"]/4-1)
 
     def test_custom_only_at_interval_ends_and_minimum_enforced(self):
         p = resolve_params({})

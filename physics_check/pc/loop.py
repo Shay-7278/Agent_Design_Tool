@@ -96,7 +96,8 @@ def run_check(job, use_cra=True):
         log.append("iteration {}: L0 pass, {} {} in {:.1f} s ({} interfaces, {} need tension, {} over f_t/SF){}".format(
             it, "RBE" if p["solver"] == "rbe" else "CRA", cra["state"], t_cra,
             cra.get("n_interfaces", 0), n_ten, n_fail,
-            "; IPOPT {} after {} iterations".format(sol["status"], sol["iterations"]) if sol else ""))
+            "; {} {} after {} iterations".format(sol.get("backend", "ipopt").upper(), sol["status"],
+                                                 sol["iterations"]) if sol else ""))
         if cra["state"] == "solved" and n_fail == 0:
             l1_ok = True
             log.append("L1 pass: " + ("stable as a dry stack" if n_ten == 0 else
