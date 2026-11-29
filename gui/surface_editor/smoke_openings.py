@@ -61,8 +61,11 @@ def main():
             assert sum(b["kind"] == "lintel" for b in r["bricks"]) == 1
             lintel = next(b for b in r["bricks"] if b["kind"] == "lintel")
             bearings = [i for i in r["interfaces"] if i["upper"] == [lintel["course"], lintel["index"]]]
-            assert any(i["centroid"][0] < 1050 for i in bearings), "CRA missed left bearing"
-            assert any(i["centroid"][0] > 1950 for i in bearings), "CRA missed right bearing"
+            # flat wall along x from 0: the jambs sit half the opening width either side of its centre
+            xs = w.editor.cps[..., 0]
+            mid = xs.min() + o["center_fraction"] * (xs.max() - xs.min())
+            assert any(i["centroid"][0] < mid - o["width_mm"] / 2 for i in bearings), "CRA missed left bearing"
+            assert any(i["centroid"][0] > mid + o["width_mm"] / 2 for i in bearings), "CRA missed right bearing"
             assert w.session.analysis_status() == "current"
             w.session.execute("remove_opening", {"expected_revision": w.session.revision, "opening_id": o["id"]})
             assert w.session.analysis_status() == "outdated"

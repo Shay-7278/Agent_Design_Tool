@@ -53,7 +53,7 @@ class NurbsModel:
 
     # ------------------------------------------------------------------ load
     @classmethod
-    def flat(cls, width=3000., height=1500., nu=6, nv=6):
+    def flat(cls, width=2500., height=1500., nu=6, nv=6):
         from .topology import plane
         file = rhino3dm.File3dm()
         file.Settings.ModelUnitSystem = rhino3dm.UnitSystem.Millimeters

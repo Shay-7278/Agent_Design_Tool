@@ -46,7 +46,7 @@ def from_points(points):
     return surface
 
 
-def plane(width=3000., height=1500., nu=6, nv=6):
+def plane(width=2500., height=1500., nu=6, nv=6):
     counts(nu, nv)
     if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not np.isfinite(x) or not 100 <= x <= 100000 for x in (width, height)):
         raise ValueError("Width and height must be between 100 and 100,000 mm")

@@ -17,7 +17,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from pyvistaqt import QtInteractor
 
 from .agent import portable_turn, run_agent
-from .editor import SurfaceEditor, default_file, _project_root
+from .editor import SurfaceEditor, default_file, startup_surface, _project_root
 from .providers import ENV_KEYS, URLS, Provider, ProviderConfig
 from .session import DesignSession, run_analysis
 from .navigation import UprightNavigation
@@ -326,7 +326,7 @@ class MainWindow(QtWidgets.QMainWindow):
             form.addRow("Allowed sampled deviation", tolerance)
         else:
             width, height = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
-            for widget, value in ((width, 3000), (height, 1500)):
+            for widget, value in ((width, 2500), (height, 1500)):
                 widget.setRange(100, 100000)
                 widget.setValue(value)
                 widget.setSuffix(" mm")
@@ -586,10 +586,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Chat-enabled NURBS surface editor")
     parser.add_argument("surface", nargs="?")
     parser.add_argument("-r", "--result")
+    parser.add_argument("--flat", action="store_true",
+                        help="start with a new 2500 x 1500 mm flat wall instead of the reference surface")
     args = parser.parse_args(argv)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     app.setStyle("Fusion")
-    window = MainWindow(Path(args.surface) if args.surface else None, args.result)
+    surface = Path(args.surface) if args.surface else None if args.flat else startup_surface()
+    window = MainWindow(surface, args.result)
     window.show()
     app.exec()
 

@@ -21,9 +21,12 @@ uv run --project .. python -m surface_editor --ai
 ```
 
 Optional: append a surface path and/or `-r path_to_result.json`.
-Without a surface path, the editor starts with a new **3000 × 1500 mm vertical
-flat wall**, with a **6 × 6 cubic control grid**, and no old brick overlay.
-To open the original reference, pass `"..\Reference Surface_1.3dm"` from `gui/`.
+Without a surface path, the editor opens the double-curved reference surface
+**`Reference Surface_1.3dm`** (about 1.76 m along the base, 1.36 m tall), as in
+`physics_check3`: editing from a shape the checks already handle is less likely to
+produce a wall that leans too far to solve. Pass `--flat` to start instead with a
+new **2500 × 1500 mm vertical flat wall** (6 × 6 cubic control grid), the same
+default as **New flat wall…**.
 
 ## Navigation, undo and changing the grid
 

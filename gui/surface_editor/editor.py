@@ -604,6 +604,16 @@ class SurfaceEditor:
         self.plotter.show()
 
 
+def startup_surface() -> Path | None:
+    """Surface opened when no path is given: the double-curved reference
+    surface (Reference Surface_1.3dm, as in physics_check3).  A design edited
+    from it starts from a shape the bond and checks are known to handle; a
+    flat start invites shapes that lean too far to solve.  None (no file) ->
+    a new flat wall."""
+    candidate = _project_root() / "Reference Surface_1.3dm"
+    return candidate if candidate.exists() else None
+
+
 def default_file() -> Path:
     here = Path(__file__).resolve().parent          # gui/surface_editor
     root = here.parent.parent                       # optionA_test/
@@ -630,7 +640,7 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit("--result needs a path") from None
         else:
             surface_args.append(a)
-    path = Path(surface_args[0]) if surface_args else None
+    path = Path(surface_args[0]) if surface_args else startup_surface()
     editor = SurfaceEditor(path, result_path=result_path)
     editor.show()
 
