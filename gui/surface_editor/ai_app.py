@@ -37,6 +37,11 @@ class EmbeddedEditor(SurfaceEditor):
         if hasattr(self, "window"):
             self.window.solver.setCurrentText(self.solver)
 
+    def _mortar_cb(self, value):
+        super()._mortar_cb(value)
+        if hasattr(self, "window"):
+            self.window.refresh_status()  # a different bed joint makes the shown analysis outdated
+
     def start_refit(self):
         if hasattr(self, "window"):
             self.window.start_analysis("full")
@@ -155,9 +160,14 @@ class MainWindow(QtWidgets.QMainWindow):
         toolbar.setMovable(False)
         for label, callback in (("Undo (Ctrl+Z)", self.editor.undo), ("Redo (Ctrl+Y)", self.editor.redo),
                                 ("Window…", self.opening_dialog),
-                                ("New flat wall…", self.new_flat_dialog), ("Rebuild grid…", self.rebuild_dialog),
+                                ("New flat wall…", self.new_flat_dialog),
+                                ("Add control points…", self.add_control_points),
+                                ("Rebuild grid…", self.rebuild_dialog),
                                 ("Reset surface", self.editor.reset),
                                 ("Toggle wall", self.editor.toggle_wall), ("Reset view", self.reset_view),
+                                ("Top view", self.plotter.view_xy),
+                                ("View from below", lambda: self.plotter.view_xy(negative=True)),
+                                ("Toggle handles", self.editor.toggle_handles),
                                 ("Save surface as…", self.save_as), ("Analysis details", self.show_analysis)):
             action = toolbar.addAction(label)
             action.triggered.connect(lambda checked=False, fn=callback: fn())
@@ -461,7 +471,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.append("Tool · " + record["tool"], r["error"])
         elif record["tool"] == "set_opening":
             self.report_opening(r)
-        elif record["tool"] in ("edit_surface", "undo_edit", "redo_edit", "rebuild_surface", "new_flat_surface", "remove_opening"):
+        elif record["tool"] in ("edit_surface", "add_control_points", "undo_edit", "redo_edit",
+                                "rebuild_surface", "new_flat_surface", "remove_opening"):
             self.append("Tool · " + record["tool"], f"Completed. Surface revision {r['revision']}.")
         else:
             self.statusBar().showMessage("AI used " + record["tool"])
@@ -512,7 +523,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         s = self.session.summary()
         if s.get("fatal"):
-            self.append("Generation failed", s["fatal"] + "\nAny previous wall remains visible; it is not the result of this run.")
+            self.append("Generation failed", f"Finished in {seconds:.1f}s · {s['freshness']}\n"
+                        f"No wall was fitted. Solver error: {s['fatal']}\n"
+                        "Any previous wall remains visible; it is not the result of this run.")
             return
         geometry = "passed" if s["geometry_check"] else "failed"
         equilibrium = "not checked" if s["equilibrium_pass"] is None else "passed" if s["equilibrium_pass"] else f"not passed ({s['equilibrium_state']})"
@@ -535,6 +548,22 @@ class MainWindow(QtWidgets.QMainWindow):
         text.setReadOnly(True)
         layout.addWidget(text)
         dialog.exec()
+
+    def add_control_points(self):
+        choices = ["Along the wall", "Up the height"]
+        choice, ok = QtWidgets.QInputDialog.getItem(self, "Add control points", "Direction", choices, 0, False)
+        if not ok:
+            return
+        per_span, ok = QtWidgets.QInputDialog.getInt(
+            self, "Add control points", "New control points per existing span (shape is unchanged)", 1, 1, 4)
+        if not ok:
+            return
+        try:
+            self.editor.add_control_points(choices.index(choice), per_span)
+        except Exception as exc:
+            self.append("Control points", str(exc))
+            return
+        self.append("Control points", f"Control grid is now {self.editor.n} × {self.editor.m}. Surface shape unchanged.")
 
     def save_as(self):
         initial = self.editor.model.path.with_name(self.editor.model.path.stem + "_edited.3dm")

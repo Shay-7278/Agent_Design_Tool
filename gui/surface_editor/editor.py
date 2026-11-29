@@ -5,7 +5,9 @@ Interaction
 - Drag an orange sphere to move that control point. Only the degree+1
   surrounding spans change (locality of NURBS).
 - Sliders on the right scale the surface about its original centroid
-  (affine map on CPs == exact scale of the surface).
+  (affine map on CPs == exact scale of the surface).  The "mortar t"
+  slider sets the bed joint thickness [mm] the next 'a' re-fit uses
+  (0 = dry stack).
 - Keys:
     x / y / z   constrain drags to that world axis
     g           free drag (no constraint)
@@ -41,6 +43,7 @@ from . import refit, wall_view
 AXIS_IDX = {"x": 0, "y": 1, "z": 2}
 L1_SOLVERS = ("rbe", "cra_penalty")  # pc/params.py SOLVERS; first = start value
 UNDO_CAP = 64
+MAX_CPS = 40  # per grid direction
 ENGAGE_GAP = 0.6  # seconds of silence before a new drag counts as a new gesture
 
 
@@ -63,10 +66,10 @@ class SurfaceEditor:
         self.res = res
         self.model = NurbsModel.load(path) if path is not None else NurbsModel.flat()
         self.cps = self.model.control_points()  # (n, m, 3) source of truth
-        self.initial = self.cps.copy()
         self.pivot = self.cps.reshape(-1, 3).mean(axis=0)
-        self.n, self.m = self.cps.shape[:2]
 
+        # Whole-surface snapshots (see _snapshot), so undo/redo also covers
+        # edits that change the control grid.
         self.undo_stack: list[dict] = []
         self.redo_stack: list[dict] = []
         self._gesture_active = False
@@ -80,6 +83,9 @@ class SurfaceEditor:
         # Overrides the solver copied from a previous result: those store every
         # resolved param, so a default change would otherwise never reach 'a'.
         self.solver = L1_SOLVERS[0]
+        self.mortar_t = 10.0   # bed joint [mm] for the next 'a' (mortar slider)
+        self.mortar_slider = None
+        self.handles_visible = True
 
         self._build_scene(off_screen)
         self.wall_actors: list = []
@@ -116,24 +122,29 @@ class SurfaceEditor:
             render_lines_as_tubes=False,
         )
         self.grid = grid
+        # The base is the lowest boundary curve of the loaded surface.
+        self.base_index = self._find_base(pts)
+        self.base_line = pv.lines_from_points(pts[self.base_index])
+        p.add_mesh(self.base_line, color="crimson", line_width=5, render_lines_as_tubes=True, name="base_edge")
+        self.plotter = p
+        self._build_cage()
 
-        self._build_cage(p)
-
-        # scale sliders (right edge, stacked)
+        # sliders (right edge, stacked): surface scale, soft pull, bed joint
         self.sliders = []
-        for k, (label, lo, hi, cb) in enumerate(
+        for k, (label, lo, hi, init, cb) in enumerate(
             [
-                ("scale X", 0.5, 1.5, self._mk_scale_cb(0)),
-                ("scale Y", 0.5, 1.5, self._mk_scale_cb(1)),
-                ("scale Z", 0.5, 1.5, self._mk_scale_cb(2)),
-                ("soft pull", 0.0, 1.0, self._soft_cb),
+                ("scale X", 0.5, 1.5, 1.0, self._mk_scale_cb(0)),
+                ("scale Y", 0.5, 1.5, 1.0, self._mk_scale_cb(1)),
+                ("scale Z", 0.5, 1.5, 1.0, self._mk_scale_cb(2)),
+                ("soft pull", 0.0, 1.0, 0.0, self._soft_cb),
+                ("mortar t", 0.0, 30.0, self.mortar_t, self._mortar_cb),
             ]
         ):
             y = 0.92 - 0.09 * k
             w = p.add_slider_widget(
                 cb,
                 rng=[lo, hi],
-                value=1.0 if label.startswith("scale") else 0.0,
+                value=init,
                 title=label,
                 pointa=(0.84, y),
                 pointb=(0.99, y),
@@ -144,6 +155,8 @@ class SurfaceEditor:
                 w.AddObserver("StartInteractionEvent", self._begin_interaction)
                 w.AddObserver("EndInteractionEvent", self._end_interaction)
             self.sliders.append(w)
+            if label == "mortar t":
+                self.mortar_slider = w
 
         # keys
         p.add_key_event("x", lambda: self._set_lock("x"))
@@ -164,17 +177,25 @@ class SurfaceEditor:
             "v: toggle fitted wall\n"
             "a: re-fit bricks to current surface\n"
             "l: L1 solver rbe / cra_penalty\n"
+            "mortar t slider: bed joint used by 'a'\n"
             "s: save .3dm   r: reset view   q: quit",
             position="upper_left",
             font_size=11,
             name="help",
         )
-        self.plotter = p
         self._status(f"loaded (L1 solver: {self.solver})")
 
-    def _build_cage(self, p):
-        """Recreate polygon and widgets when control-grid topology changes."""
-        p.widgets.clear_sphere_widgets()
+    @staticmethod
+    def _find_base(pts: np.ndarray):
+        """Index of the lowest boundary curve of the evaluated (res, res, 3) grid."""
+        edges = [(slice(None), 0), (slice(None), -1), (0, slice(None)), (-1, slice(None))]
+        return min(edges, key=lambda e: pts[e][:, 2].mean())
+
+    def _build_cage(self) -> None:
+        """(Re)create the control polygon and one draggable handle per CP,
+        e.g. when the control grid changes."""
+        p = self.plotter
+        self.n, self.m = self.cps.shape[:2]
         poly = pv.PolyData(self.cps.reshape(-1, 3))
         segs: list[int] = []
         for i in range(self.n):
@@ -184,25 +205,28 @@ class SurfaceEditor:
                 if j + 1 < self.m:
                     segs += [2, self._flat(i, j), self._flat(i, j + 1)]
         poly.lines = np.array(segs)
-        p.add_mesh(poly, name="control_polygon", color="dimgray", line_width=2, render_lines_as_tubes=True)
+        self.cp_actor = p.add_mesh(poly, color="dimgray", line_width=2, render_lines_as_tubes=True, name="cp_poly")
         self.cp_poly = poly
-
-        # draggable CP handles
+        p.widgets.clear_sphere_widgets()
+        if not self.handles_visible:
+            self.cp_actor.SetVisibility(False)
+            return
+        # handle size follows the current surface (a new design can be another size)
         diag = np.linalg.norm(
             self.cps.reshape(-1, 3).max(axis=0) - self.cps.reshape(-1, 3).min(axis=0)
         )
-        radius = max(diag * 0.012, 1.0)
+        self.handle_radius = max(diag * 0.012, 1.0)
         p.add_sphere_widget(
             self.on_drag,
             center=self.cps.reshape(-1, 3),
-            radius=radius,
+            radius=self.handle_radius,
             color="darkorange",
             selected_color="magenta",
             test_callback=False,
             interaction_event="always",
             pass_widget=True,
         )
-
+        # one undo step per whole drag gesture
         for w in p.widgets.sphere_widgets:
             w.AddObserver("StartInteractionEvent", self._begin_interaction)
             w.AddObserver("EndInteractionEvent", self._end_interaction)
@@ -218,14 +242,18 @@ class SurfaceEditor:
         self.axis_lock = axis
         self._status(f"drag axis: {axis or 'free'}")
 
-    def _push_undo(self) -> None:
-        self.undo_stack.append(self._snapshot())
+    def _push_undo(self, state: dict | None = None) -> None:
+        self.undo_stack.append(self._snapshot() if state is None else state)
         self.redo_stack.clear()
         if len(self.undo_stack) > UNDO_CAP:
             self.undo_stack.pop(0)
 
     def _snapshot(self):
-        return {"surface": self.model._srf.Encode(), "pivot": self.pivot.copy(), "scales": self.scales.copy(),
+        # The base edge belongs to the surface: undo/redo/reset restore it with
+        # the geometry.  None (snapshot taken before the scene exists) = detect
+        # it again from that surface on restore.
+        return {"surface": self.model._srf.Encode(), "pivot": self.pivot.copy(),
+                "scales": self.scales.copy(), "base_index": getattr(self, "base_index", None),
                 "openings": copy.deepcopy(self.model.openings)}
 
     def _restore(self, state):
@@ -236,8 +264,10 @@ class SurfaceEditor:
         self.n, self.m = self.model.shape
         self.pivot = state["pivot"].copy()
         self._reset_scales(state["scales"])
+        base = state.get("base_index")
+        self.base_index = base if base is not None else self._find_base(self.model.evaluate(self.res, self.res))
         if shape_changed:
-            self._build_cage(self.plotter)
+            self._build_cage()
         self._gesture_active = False
         self.drag_index = None
         self._sync_scene()
@@ -249,8 +279,11 @@ class SurfaceEditor:
         self._push_undo()
         points = [surface.Points.GetPoint(i, j) for i in range(surface.Points.CountU) for j in range(surface.Points.CountV)]
         pivot = np.array([[p.X, p.Y, p.Z] for p in points]).mean(axis=0)
-        self._restore({"surface": surface.Encode(), "pivot": pivot, "scales": np.ones(3),
+        # base_index None: a new design can have its base on another boundary
+        self._restore({"surface": surface.Encode(), "pivot": pivot, "scales": np.ones(3), "base_index": None,
                        "openings": self.model.openings if openings is None else openings})
+        self._build_cage()  # handle size follows the new surface
+        self.plotter.render()
 
     def apply_openings(self, openings):
         self._push_undo()
@@ -272,6 +305,7 @@ class SurfaceEditor:
         self.model.set_control_points(self.cps)
         pts = self.model.evaluate(self.res, self.res)
         self.grid.points = pts.reshape(-1, 3, order=self.flat_order)
+        self.base_line.points = pts[self.base_index]
         self.cp_poly.points = self.cps.reshape(-1, 3)
         if not self._guard:
             self._guard = True
@@ -359,7 +393,48 @@ class SurfaceEditor:
     def _soft_cb(self, value):
         self.soft = float(value)
 
+    def _mortar_cb(self, value):
+        if self._guard:
+            return
+        self.mortar_t = float(value)
+
+    def set_mortar_t(self, t: float) -> None:
+        """Set the bed joint thickness [mm] and move the slider to it."""
+        self.mortar_t = float(t)
+        if self.mortar_slider is not None:
+            self._guard = True
+            try:
+                self.mortar_slider.GetRepresentation().SetValue(self.mortar_t)
+            finally:
+                self._guard = False
+
     # ------------------------------------------------------------- undo/reset
+    def toggle_handles(self) -> None:
+        self.handles_visible = not self.handles_visible
+        self._build_cage()
+        self.plotter.render()
+        self._status("handles shown" if self.handles_visible else "handles hidden (toggle again to edit by dragging)")
+
+    def add_control_points(self, direction: int, per_span: int) -> None:
+        """Insert knots along U (0) or V (1): more handles, identical surface."""
+        state = self._snapshot()
+        try:
+            self.model.insert_knots(direction, per_span)
+            if max(self.model.shape) > MAX_CPS:
+                raise ValueError(f"that would exceed {MAX_CPS} control points in one direction")
+        except Exception:
+            self.model._srf = rhino3dm.CommonObject.Decode(state["surface"])
+            raise
+        self._push_undo(state)
+        self.cps = self.model.control_points()
+        self.drag_index = None
+        self.last_event = 0.0
+        self._reset_scales()
+        self._build_cage()
+        self._sync_scene()
+        self.plotter.render()
+        self._status(f"control grid now {self.n} x {self.m}")
+
     def undo(self) -> None:
         if not self.undo_stack:
             self._status("nothing to undo")
@@ -408,6 +483,9 @@ class SurfaceEditor:
         self.wall_actors = []
         result = wall_view.load_result(result_path)
         self._wall_result_path = Path(result_path)
+        params = result.get("params") or {}
+        if "mortar_t" in params:
+            self.set_mortar_t(float(params["mortar_t"]))
         for status, mesh in wall_view.build_wall_meshes(result):
             a = self.plotter.add_mesh(
                 mesh,
@@ -450,11 +528,7 @@ class SurfaceEditor:
         if self._refit_busy:
             self._status("fit already running...")
             return
-        src = self._wall_result_path or wall_view.find_latest_result(_project_root())
-        # No earlier result: an empty dict makes the solver use pc/params.py DEFAULTS.
-        params = wall_view.load_result(src)["params"] if src is not None else {}
-        params = {**params, "solver": self.solver}
-        source = Path(src).stem if src is not None else "solver defaults"
+        params, source = self._refit_params()
         self._status("extracting sections from current surface...")
         try:
             job = refit.build_job(self.model, params, use_cra=True)
@@ -466,7 +540,7 @@ class SurfaceEditor:
         self._refit_done = False
         self._refit_error = None
         self._status(f"fitting bricks to current surface "
-                     f"(L1 {self.solver}, params from {source})...")
+                     f"(L1 {self.solver}, mortar {self.mortar_t:g} mm, params from {source})...")
 
         def worker():
             try:
@@ -479,6 +553,18 @@ class SurfaceEditor:
                 self._refit_done = True
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _refit_params(self) -> tuple[dict, str]:
+        """(params, source label) for the next 'a': the params of the wall
+        currently shown (no earlier result: an empty dict, so the solver uses
+        its pc/params.py defaults), with the GUI's own picks on top -- the
+        'l' solver and the mortar t slider.  Results store every resolved
+        param, so without these overrides a GUI change would never reach 'a'.
+        """
+        src = self._wall_result_path or wall_view.find_latest_result(_project_root())
+        params = wall_view.load_result(src)["params"] if src is not None else {}
+        source = Path(src).stem if src is not None else "solver defaults"
+        return {**params, "solver": self.solver, "mortar_t": self.mortar_t}, source
 
     def toggle_solver(self) -> None:
         i = L1_SOLVERS.index(self.solver)

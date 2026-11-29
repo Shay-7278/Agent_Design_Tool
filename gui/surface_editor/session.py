@@ -15,6 +15,9 @@ from . import refit, wall_view
 from .topology import change_grid, plane
 from .openings import geometry, validate_openings
 
+BASE_LEVEL_TOL = 0.5  # mm
+EDGES = {"j=0": (slice(None), 0), "j=last": (slice(None), -1), "i=0": (0, slice(None)), "i=last": (-1, slice(None))}
+
 
 def surface_hash(model):
     s = model._srf
@@ -43,6 +46,9 @@ class DesignSession:
         self._points = editor.cps.copy()
         self._geometry_hash = surface_hash(editor.model)
         self.origin, self.frame = local_frame(editor.cps)
+        # The surface's bottom boundary curve depends only on this control-point row,
+        # so the base is level exactly when these points share one height.
+        self.base_edge = self._find_base_edge()
         self.result = wall_view.load_result(editor._wall_result_path) if editor._wall_result_path else None
         self.running = None
         self.last_error = None
@@ -50,7 +56,19 @@ class DesignSession:
         self.start_analysis = None
         editor.on_surface_changed = self.observe_change
 
+    def _find_base_edge(self):
+        # The real editor tracks the base per surface (restored by undo/redo/
+        # reset); follow it so the level check guards the edge shown in red.
+        index = getattr(self.editor, "base_index", None)
+        for key, edge in EDGES.items():
+            if index is not None and edge == index:
+                return key
+        cps = self.editor.cps
+        return min(EDGES, key=lambda k: cps[EDGES[k]][:, 2].mean())
+
     def observe_change(self):
+        if getattr(self.editor, "base_index", None) is not None:
+            self.base_edge = self._find_base_edge()
         current_hash = surface_hash(self.editor.model)
         if current_hash != self._geometry_hash:
             self.revision += 1
@@ -68,6 +86,8 @@ class DesignSession:
             return "outdated"
         if self.result.get("fatal"):
             return "generation failed"
+        if float((self.result.get("params") or {}).get("mortar_t", 10.0)) != self.editor.mortar_t:
+            return "outdated"
         return "current"
 
     def state(self):
@@ -76,7 +96,9 @@ class DesignSession:
                 "degree": list(e.model.degree), "local_origin": self.origin.tolist(),
                 "local_axes_world": {name: self.frame[:, k].tolist() for k, name in enumerate(("width", "depth", "height"))},
                 "world_bounds": [e.cps.min(axis=(0, 1)).tolist(), e.cps.max(axis=(0, 1)).tolist()],
-                "control_points_world": e.cps.tolist(), "analysis_status": self.analysis_status(),
+                "control_points_world": e.cps.tolist(), "base_edge": self.base_edge,
+                "mortar_t_mm": e.mortar_t,
+                "analysis_status": self.analysis_status(),
                 "openings": copy.deepcopy(e.model.openings),
                 "running_analysis": self.running, "undo_available": bool(e.undo_stack),
                 "redo_available": bool(getattr(e, "redo_stack", [])),
@@ -88,6 +110,7 @@ class DesignSession:
 
     def execute(self, name, args):
         fields = {"get_surface_state": set(), "edit_surface": {"expected_revision", "operations"},
+                  "add_control_points": {"expected_revision", "direction", "per_span"},
                   "undo_edit": {"expected_revision"}, "redo_edit": {"expected_revision"},
                   "rebuild_surface": {"expected_revision", "count_u", "count_v", "mode", "tolerance_mm"},
                   "new_flat_surface": {"expected_revision", "width_mm", "height_mm", "count_u", "count_v"},
@@ -135,6 +158,13 @@ class DesignSession:
         if name == "edit_surface":
             self.check_revision(args["expected_revision"])
             candidate = apply_operations(self.editor.cps, args["operations"], self.origin, self.frame)
+            base_z = candidate[EDGES[self.base_edge]][:, 2]
+            if np.ptp(base_z) > BASE_LEVEL_TOL:
+                raise ValueError(
+                    f"Edit rejected: the wall base (control points with {self.base_edge}) must stay level so "
+                    f"brick courses can be fitted, but this edit leaves them spanning {np.ptp(base_z):.1f} mm in "
+                    "height. Nothing was changed. Keep the base row at one height, e.g. use keep_boundary, "
+                    "or set_points to give every base point the same z.")
             check = clone_model(self.editor.model)
             check.set_control_points(candidate)
             if not check._srf.IsValid or not np.isfinite(check.evaluate(15, 15)).all():
@@ -142,6 +172,14 @@ class DesignSession:
             self.editor.apply_control_points(candidate)
             return {"revision": self.revision, "applied": True, "analysis_status": self.analysis_status(),
                     "note": "Control-cage deformation applied; structural performance has not been checked."}
+        if name == "add_control_points":
+            self.check_revision(args["expected_revision"])
+            if args["direction"] not in ("width", "height"):
+                raise ValueError("direction must be width or height")
+            self.editor.add_control_points(0 if args["direction"] == "width" else 1, args["per_span"])
+            return {"revision": self.revision, "grid_shape": list(self.editor.cps.shape[:2]),
+                    "note": "Surface shape unchanged, but control-point indices changed. "
+                            "Call get_surface_state before set_points or index-based edits."}
         if name == "undo_edit":
             self.check_revision(args["expected_revision"])
             if not self.editor.undo_stack:
@@ -164,10 +202,12 @@ class DesignSession:
         snapshot = clone_model(self.editor.model)
         params = dict(self.result.get("params", {})) if self.result else {}
         params["solver"] = self.editor.solver
+        params["mortar_t"] = self.editor.mortar_t
         for opening in snapshot.openings:
             geometry(snapshot, opening, params)
         meta = {"run_id": uuid.uuid4().hex, "revision": self.revision,
-                "surface_hash": surface_hash(snapshot), "solver": self.editor.solver, "mode": mode}
+                "surface_hash": surface_hash(snapshot), "solver": self.editor.solver,
+                "mortar_t": self.editor.mortar_t, "mode": mode}
         self.running = meta.copy()
         self.last_error = None
         self.changed()

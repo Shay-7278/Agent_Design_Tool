@@ -17,7 +17,7 @@ Or run directly (also works if PowerShell blocks scripts):
 
 ```powershell
 cd gui
-..\.venv\Scripts\python.exe -m surface_editor --ai
+uv run --project .. python -m surface_editor --ai
 ```
 
 Optional: append a surface path and/or `-r path_to_result.json`.
@@ -184,7 +184,7 @@ smooth, flatten, wave, and explicit control-point edits. It does not match promp
 against a hard-coded list of phrases. The LLM selects and composes tools from their schemas.
 One batch is one undo step. You can continue dragging handles after an AI edit.
 **Ctrl+Enter** sends a message. **Stop AI** prevents further tool execution; a pending
-HTTP request can take up to its 90-second timeout to finish. Completed edits are retained.
+HTTP request can take up to its 300-second timeout to finish. Completed edits are retained.
 
 ## Geometry semantics and limits
 
@@ -198,11 +198,22 @@ HTTP request can take up to its 90-second timeout to finish. Completed edits are
   **soft pull** slider controls neighbor movement during manual dragging.
 - Edits change the existing control cage. Wave/bend amplitude is a cage displacement,
   not a guarantee of exact amplitude on the evaluated NURBS surface.
+- The default flat wall and the reference surface have a 6 × 6 grid, too coarse for fine
+  detail such as several waves along the wall. **Add control points…** (toolbar), or the
+  AI's `add_control_points` tool, inserts knots along the wall or up its height. The surface
+  shape stays exactly the same, the edit is undoable, and **Reset surface** returns to the
+  loaded grid. Aim for about 4 control points per wave cycle. Degree and weights stay
+  unchanged. Use flatten(depth) for a planar wall.
 - Ordinary editing operations retain topology, degree, knots and weights. The
-  separate `rebuild_surface` tool changes the grid: refinement preserves the original
-  NURBS degree/shape, while rebuilding creates a non-rational cubic approximation.
-  The UI and AI support 4–20 points in each direction. Trimming, holes and manual
+  separate `rebuild_surface` tool (**Rebuild grid…**) sets exact counts: refinement
+  preserves the original NURBS degree/shape, while rebuilding creates a non-rational cubic
+  approximation; it supports 4–20 points in each direction. Trimming, holes and manual
   NURBS weight editing are not implemented.
+- Wave along the width accepts an optional `fade_height` (fraction of wall height): full
+  strength at the base, fading to zero at that height, for base-only undulation.
+- AI edits must keep the wall base level (one shared height for the base row of control
+  points), so brick courses stay horizontal. Edits that tilt the base are rejected;
+  manual dragging is not restricted.
 - Edits are additive to the current state; this is not a persistent parametric modifier
   stack. Undo or explicit corrective changes support iteration.
 - Numeric, index, shape and basic validity checks run before commit. They do not prove

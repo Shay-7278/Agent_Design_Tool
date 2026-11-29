@@ -5,7 +5,7 @@ from PySide6 import QtCore, QtWidgets, QtTest
 
 from .ai_app import MainWindow
 from .navigation import orbit
-from .topology import sample
+from .topology import from_points, plane, sample
 from .session import surface_hash
 
 
@@ -81,6 +81,30 @@ def main():
         assert e.model.shape == (6, 6)
         np.testing.assert_allclose(e.cps, before)
         print("PASS new plane, reducing grid, undo and reset across topologies", flush=True)
+
+        # A sideways surface (base on its i=0 side), then a new flat wall (base j=0):
+        # undo/redo must bring back the base edge of the restored surface.
+        flat = plane(2400, 1200, 6, 6)
+        grid = np.array([[[flat.Points.GetPoint(i, j).Z, 0., flat.Points.GetPoint(i, j).X]
+                          for j in range(6)] for i in range(6)])
+        e.replace_surface(from_points(grid))
+
+        def check_base(edge):
+            assert s.base_edge == edge, (s.base_edge, edge)
+            np.testing.assert_allclose(e.base_line.points, e.model.evaluate(e.res, e.res)[e.base_index])
+
+        check_base("i=0")
+        s.execute("new_flat_surface", {"expected_revision": s.revision, "width_mm": 2400, "height_mm": 1200,
+                                       "count_u": 6, "count_v": 6})
+        check_base("j=0")
+        e.undo()
+        check_base("i=0")
+        e.redo()
+        check_base("j=0")
+        e.reset()
+        check_base("j=0")
+        np.testing.assert_allclose(e.cps, before)
+        print("PASS base edge follows undo/redo/reset across designs", flush=True)
 
         camera = window.plotter.camera
         camera.up = (0, 0, 1)
