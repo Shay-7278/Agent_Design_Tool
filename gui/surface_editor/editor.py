@@ -36,6 +36,10 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 import rhino3dm
+from vtkmodules.vtkCommonCore import vtkLogger
+
+# VTK logs warnings (e.g. camera view-up resets) to the console; keep errors only.
+vtkLogger.SetStderrVerbosity(vtkLogger.VERBOSITY_ERROR)
 
 from .model import NurbsModel
 from . import refit, wall_view
@@ -52,7 +56,36 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
+GUI_PARAMS = ("solver", "mortar_t")   # set with the GUI's own controls, not --param
+
+
+def parse_param_overrides(items: list[str]) -> dict:
+    """--param name=value overrides for the solver jobs the GUI starts, parsed
+    and checked by physics_check/pc/params.py parse_param_args (loaded by file
+    path, so the GUI does not need physics_check on sys.path).  Exits with a
+    message on a bad item."""
+    if not items:
+        return {}
+    import importlib.util
+    path = _project_root() / "physics_check" / "pc" / "params.py"
+    spec = importlib.util.spec_from_file_location("_pc_params", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        out = mod.parse_param_args(items)
+    except ValueError as err:
+        raise SystemExit(str(err)) from None
+    owned = sorted(set(out) & set(GUI_PARAMS))
+    if owned:
+        raise SystemExit("set {} with the GUI controls, not --param".format(", ".join(owned)))
+    return out
+
+
 class SurfaceEditor:
+    # --param overrides, applied on top of the loaded result's params for
+    # every solve this editor starts (main(), ai_app.main())
+    param_overrides: dict = {}
+
     def __init__(
         self,
         path: str | Path | None = None,
@@ -564,7 +597,10 @@ class SurfaceEditor:
         src = self._wall_result_path or wall_view.find_latest_result(_project_root())
         params = wall_view.load_result(src)["params"] if src is not None else {}
         source = Path(src).stem if src is not None else "solver defaults"
-        return {**params, "solver": self.solver, "mortar_t": self.mortar_t}, source
+        if self.param_overrides:
+            source += " + --param " + ", ".join(f"{k}={v}" for k, v in self.param_overrides.items())
+        return {**params, **self.param_overrides,
+                "solver": self.solver, "mortar_t": self.mortar_t}, source
 
     def toggle_solver(self) -> None:
         i = L1_SOLVERS.index(self.solver)
@@ -621,6 +657,7 @@ def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     result_path: str | None = None
     surface_args: list[str] = []
+    param_args: list[str] = []
     it = iter(argv)
     for a in it:
         if a in ("-r", "--result"):
@@ -628,10 +665,17 @@ def main(argv: list[str] | None = None) -> None:
                 result_path = next(it)
             except StopIteration:
                 raise SystemExit("--result needs a path") from None
+        elif a in ("-p", "--param"):
+            try:
+                param_args.append(next(it))
+            except StopIteration:
+                raise SystemExit("--param needs name=value") from None
         else:
             surface_args.append(a)
+    overrides = parse_param_overrides(param_args)
     path = Path(surface_args[0]) if surface_args else None
     editor = SurfaceEditor(path, result_path=result_path)
+    editor.param_overrides = overrides
     editor.show()
 
 

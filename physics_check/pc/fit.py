@@ -32,8 +32,10 @@ on odd courses the joint next to each half brick is exactly g; on even
 courses the joint next to each end brick is g/2 + (cell - L)/2, i.e. about
 g when the cell is about L + g.
 
-Closed courses keep the per-course count from ``course_count`` and are placed
-evenly with the offset_distance running bond.
+Closed courses get the per-course count from ``course_count``; course 0 and a
+ring over an open course keep it and are placed evenly with the
+offset_distance running bond.  A ring over a ring is re-laid in
+l0.settle_counts by wall.place_ring_bond, over the joints of the ring below.
 
 The Z scaling and the section cuts need Rhino and live in
 ``physics_check_gh.py``; this module gets the cut sections as plan polylines.
@@ -151,13 +153,16 @@ def surface_lean(paths, max_overhang):
     where the surface leans back.  An estimate (worst points of different
     courses need not line up, and the QP spreads the deviation over the
     courses above and below): the bricks must depart from the surface about
-    this much to pass L0.
+    this much to pass L0.  Points of course k beyond the ends of an open
+    course k - 1 (a ring over an opening) have nothing below and are skipped.
     """
     lean, need = [0.0], [0.0]
     lag = 0.0
     for k in range(1, len(paths)):
         lo = paths[k - 1]
-        lats = [lo.nearest(q)[1] for q in paths[k].pts]
+        near = [lo.nearest(q) for q in paths[k].pts]
+        lats = [lat for s, lat in near
+                if lo.closed or 1e-6 < s < lo.length - 1e-6] or [0.0]
         lean.append(max(lats, key=abs))
         want = lag + lean[-1]                      # where the bricks would need to step
         lag = want - max(-max_overhang, min(max_overhang, want))
@@ -216,17 +221,29 @@ def clamp_paths(paths, p):
     surface.  An open course spans the surface course's ends, but runs past
     the ends of the course below by no more than an end half brick allows.
 
+    A course that is closed while the course below is open, or the other way
+    round (the top or the bottom of an opening), is not built over the
+    course below: a ring cannot follow an open line, and an open line has no
+    ends on a ring.  Its line is the surface section itself.
+
     The bricks are then counted and placed on these lines, and the fitted
     position is on them.  Returns (paths, [largest sideways distance from the
-    surface per course [mm]], [mm cut from the course's ends]).
+    surface per course [mm]], [mm cut from the course's ends], [courses whose
+    line follows the surface because they switch between open and closed]).
     """
     lim = max(0.0, p["max_overhang"] - CLAMP_MARGIN)
     half = 0.5 * p["brickL"]
     allow = max(0.0, 0.25 * p["brickL"] - p["min_balance"] - CLAMP_MARGIN)
-    out, moves, trims = [paths[0]], [0.0], [0.0]
+    out, moves, trims, switched = [paths[0]], [0.0], [0.0], []
     for k in range(1, len(paths)):
         lo, surf = out[k - 1], paths[k]
-        closed = surf.closed and lo.closed
+        if surf.closed != lo.closed:
+            out.append(surf)
+            moves.append(0.0)
+            trims.append(0.0)
+            switched.append(k)
+            continue
+        closed = surf.closed
         if closed:
             s_a, s_b, cut = 0.0, lo.length, 0.0
         else:
@@ -284,7 +301,7 @@ def clamp_paths(paths, p):
         out.append(line)
         moves.append(max(abs(surf.nearest(q)[1]) for q in pts[::5]))
         trims.append(cut)
-    return out, moves, trims
+    return out, moves, trims, switched
 
 
 def fit_sections(sections, p):
@@ -298,7 +315,7 @@ def fit_sections(sections, p):
     secs = [(offset_polyline(pts, closed, p["face_offset"]), closed) for pts, closed in sections]
     secs = align_sections(secs)
     surface = [Path2(pts, closed) for pts, closed in secs]
-    paths, moves, trims = clamp_paths(surface, p)
+    paths, moves, trims, switched = clamp_paths(surface, p)
 
     counts, joints = [], []
     for k, path in enumerate(paths):
@@ -319,4 +336,5 @@ def fit_sections(sections, p):
                     "middle brick ({:.1f} mm)".format(k, path.length, need))
         counts.append(n)
         joints.append(j)
-    return paths, counts, joints, {"surface": surface, "moves": moves, "trims": trims}
+    return paths, counts, joints, {"surface": surface, "moves": moves, "trims": trims,
+                                   "switched": switched}

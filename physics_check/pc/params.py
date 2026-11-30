@@ -17,6 +17,9 @@ DEFAULTS = {
     "max_head": 25.0,
     "offset_distance": None,   # -> (brickL + head_joint) / 2
     "face_offset": 0.0,
+    "close_gap": 0.0,          # sections (close.py): join section pieces and close a course into
+                               # a ring across gaps up to this [mm]; 0 = off (longest piece as cut).
+                               # Set it above the widest seam gap, below the narrowest opening
     "density": 1900.0,
     "mu": 0.84,
     "f_t": 0.2e6,
@@ -30,6 +33,10 @@ DEFAULTS = {
                                # (the QP clean-up and L1 then use brickL / 2 per move, see move_cap)
     "min_step": 1.0,           # smallest L1 move tried before flagging [mm]
     "slide_step": 5.0,         # overhang reduction for suspected sliding [mm]
+    "l1_stack": True,          # L1 tension repair: move the failing brick together with every
+                               # brick it carries (its load cone), so the wall above is pushed
+                               # back as one piece; falls back to moving the brick alone when that
+                               # makes a new L0 failure.  False = move the brick alone (old)
     "nmax": 10,                # CRA neighbours per block
     "tmax": 1e-5,              # CRA interface flatness tolerance [m]
     "amin": 1e-4,              # CRA minimum interface area [m2]
@@ -57,6 +64,14 @@ DEFAULTS = {
     "end_max_cantilever": None,  # bond layout (end_support): how far an end-fill piece may run past
                                # the end of its contact with the course below, along the course
                                # [mm]; None -> brickL / 4; <= 0 = no limit
+    "corbel": True,            # openings (opening.py): a run of open courses under a closed one
+                               # (a doorway head) is closed by corbelling: the jamb ends step into
+                               # the opening, each course by at most end_max_cantilever, until a
+                               # closing brick of the head ring spans the rest.  False = the head
+                               # ring is laid by count over the open gap (it floats there)
+    "corbel_gap": None,        # openings: widest gap the closing brick may span [mm];
+                               # None -> (1 - min_contact) * brickL (its bearing (L - gap) >=
+                               # min_contact * L)
     "max_drop": 10,            # QP L0 repair: most bricks dropped per call where no position
                                # with enough contact exists (l0qp.py); 0 = never drop
     "stage_check": True,       # construction stages (stages.py): after L1, solve the wall after
@@ -77,6 +92,29 @@ def move_cap(p):
     return p["max_move"] if p["max_move"] > 0 else 0.5 * p["brickL"]
 
 
+def parse_param_args(items):
+    """Command-line overrides ["name=value", ...] -> {name: value}.
+
+    The value is read as JSON when it parses (30, 2.5, true, null), else kept
+    as text (rbe).  Raises ValueError on a missing "=" or an unknown name, so
+    a typo stops the run instead of being ignored."""
+    import json
+    out = {}
+    for item in items or ():
+        name, sep, text = item.partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise ValueError("--param needs name=value, got {!r}".format(item))
+        if name not in DEFAULTS:
+            raise ValueError("unknown parameter {!r} (see physics_check/pc/params.py)".format(name))
+        text = text.strip()
+        try:
+            out[name] = json.loads(text)
+        except ValueError:
+            out[name] = text
+    return out
+
+
 def resolve_params(given):
     """Fill defaults and the derived defaults."""
     p = dict(DEFAULTS)
@@ -84,7 +122,7 @@ def resolve_params(given):
         if v is not None:
             p[k] = v
     for k in ("brickL", "brickW", "brickH", "mortar_t", "head_joint", "min_head",
-              "max_head", "face_offset", "density", "mu", "f_t", "SF", "min_contact", "min_balance",
+              "max_head", "face_offset", "close_gap", "density", "mu", "f_t", "SF", "min_contact", "min_balance",
               "move_step", "min_step", "slide_step", "tmax", "amin", "cra_timeout", "qp_trust",
               "max_rotation", "qp_smooth", "end_tol", "end_overrun", "stage_f_t"):
         p[k] = float(p[k])
@@ -93,7 +131,7 @@ def resolve_params(given):
     if isinstance(p["stage_check"], str):
         p["stage_check"] = p["stage_check"].strip().lower() not in ("0", "false", "no", "off", "")
     p["stage_check"] = bool(p["stage_check"])
-    for k in ("end_support",):
+    for k in ("end_support", "corbel", "l1_stack"):
         if isinstance(p[k], str):
             p[k] = p[k].strip().lower() not in ("0", "false", "no", "off", "")
         p[k] = bool(p[k])
@@ -108,7 +146,9 @@ def resolve_params(given):
         p["max_move"] = 0.0
     if p["end_max_cantilever"] is None:
         p["end_max_cantilever"] = 0.25 * p["brickL"]
-    for k in ("offset_distance", "max_overhang", "max_move", "end_max_cantilever"):
+    if p["corbel_gap"] is None:
+        p["corbel_gap"] = (1.0 - p["min_contact"]) * p["brickL"]
+    for k in ("offset_distance", "max_overhang", "max_move", "end_max_cantilever", "corbel_gap"):
         p[k] = float(p[k])
     p["solver"] = str(p["solver"]).strip().lower()
     p["rbe_backend"] = str(p["rbe_backend"]).strip().lower()

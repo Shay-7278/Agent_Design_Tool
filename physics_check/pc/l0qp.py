@@ -67,6 +67,7 @@ import time
 
 from .geom2d import overlap, overlap_poly, rect_gap
 from .l0 import DIRS16, DIRS_LATERAL, smallest_move
+from .params import move_cap
 
 PENALTY = 1e3   # objective cost per mm of remaining violation (slack)
 MARGIN = 1.0    # mm kept inside each limit, for the linearisation error
@@ -600,6 +601,58 @@ def _affected(wall, b, extra):
     return out
 
 
+def _group_move(wall, b, pins):
+    """b with no passing single move (typically pinned between its neighbours
+    at a tight bend in plan, where any move closes a head joint): move b and
+    its two neighbours in the course together by the same plan vector, the
+    smallest distance (move_step steps up to move_cap) along DIRS16 (or
+    DIRS_LATERAL when one of them is pinned) at which b passes and no brick
+    they affect gets an L0 failure it did not have.  Returns True if moved."""
+    p = wall.p
+    row = [c for c in wall.courses[b.k] if c is not b
+           and (not hasattr(wall, "movable") or wall.movable(c))]
+    cx, cy = wall.pose(b)[:2]
+    row.sort(key=lambda c: math.hypot(wall.pose(c)[0] - cx, wall.pose(c)[1] - cy))
+    group = [b] + row[:2]
+    if len(group) < 2:
+        return False
+    tx, ty, nx, ny = wall.course_axes(b)
+    start = [(c, c.s, c.u, c.status, wall.course_axes(c)) for c in group]
+    near = set()
+    for c in group:
+        near.update(_affected(wall, c, move_cap(p) + 1.0))
+    before = dict((c, wall.check(c)) for c in near)
+    dirs = DIRS_LATERAL if any(c in pins for c in group) else DIRS16
+
+    def put(vx, vy):
+        for c, s0, u0, _st, (ctx, cty, cnx, cny) in start:
+            wall.move(c, s0 + vx * ctx + vy * cty, u0 + vx * cnx + vy * cny)
+
+    def undo():
+        for c, s0, u0, st, _ax in start:
+            c.s, c.u, c.status = s0, u0, st
+
+    best = None
+    for ds, du in dirs:
+        vx, vy = ds * tx + du * nx, ds * ty + du * ny      # plan vector per mm
+        d = p["move_step"]
+        while d <= move_cap(p) + 1e-9 and (best is None or d < best[0]):
+            put(vx * d, vy * d)
+            ok = not wall.check(b) and all(wall.check(c) <= before[c] for c in near)
+            undo()
+            if ok:
+                best = (d, vx, vy)
+                break
+            d += p["move_step"]
+    if best is None:
+        return False
+    d, vx, vy = best
+    put(vx * d, vy * d)
+    for c in group:
+        c.st, c.ut, c.rt = c.s, c.u, c.r
+    return True
+
+
 def _polish(wall, pins, passes=3):
     """After the QP stalls: per failing brick, the smallest single move that
     makes it pass (l0.smallest_move, exact geometry), kept only if the
@@ -617,6 +670,8 @@ def _polish(wall, pins, passes=3):
             dirs = DIRS_LATERAL if b in pins else DIRS16
             res = smallest_move(wall, b, dirs, lambda s, u, b=b: not wall.check(b, s, u))
             if res is None:
+                if _group_move(wall, b, pins):
+                    moved += 1
                 continue
             near = _affected(wall, b, res[0] + 1.0)
             before = sum(brick_violation(wall, c) for c in near)

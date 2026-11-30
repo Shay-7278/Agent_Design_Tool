@@ -126,7 +126,8 @@ class DesignSession:
             existing = self.editor.model.openings
             if existing and existing[0]["id"] != candidate[0]["id"]:
                 raise ValueError("One opening is supported. Update its existing ID or remove it first.")
-            params = self.result.get("params", {}) if self.result else {}
+            params = dict(self.result.get("params", {})) if self.result else {}
+            params.update(getattr(self.editor, "param_overrides", {}))   # --param (editor.py)
             effective, _, _ = geometry(self.editor.model, candidate[0], params)
             self.editor.apply_openings(candidate)
             return {"revision": self.revision, "opening": effective,
@@ -201,6 +202,7 @@ class DesignSession:
             raise ValueError("mode must be fast or full")
         snapshot = clone_model(self.editor.model)
         params = dict(self.result.get("params", {})) if self.result else {}
+        params.update(getattr(self.editor, "param_overrides", {}))   # --param (editor.py)
         params["solver"] = self.editor.solver
         params["mortar_t"] = self.editor.mortar_t
         for opening in snapshot.openings:

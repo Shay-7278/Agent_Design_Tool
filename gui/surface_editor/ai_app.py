@@ -17,7 +17,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from pyvistaqt import QtInteractor
 
 from .agent import portable_turn, run_agent
-from .editor import SurfaceEditor, default_file, _project_root
+from .editor import SurfaceEditor, default_file, _project_root, parse_param_overrides
 from .providers import ENV_KEYS, URLS, Provider, ProviderConfig
 from .session import DesignSession, run_analysis
 from .navigation import UprightNavigation
@@ -152,6 +152,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plotter.add_axes()
         self.plotter.camera_position = "iso"
         self.navigation = UprightNavigation(self.plotter)
+        # 'r' = Reset view (iso, Z up) instead of a bare camera reset, which keeps a
+        # top-down view's direction and makes VTK reset the view-up.
+        self.plotter.clear_events_for_key("r", raise_on_missing=False)
+        self.plotter.add_key_event("r", self.reset_view)
         self.plotter.set_background("#f4f7fa")
         # The embedded window supplies its own save/analyze controls.
         self.plotter.add_text("Right-drag: orbit · Shift+right-drag: pan · Wheel: zoom\nDrag handles to edit · Ctrl+Z: undo · Ctrl+Y: redo",
@@ -263,7 +267,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.plotter.render()
             return
         o = self.editor.model.openings[0]
-        params = self.session.result.get("params", {}) if self.session.result else {}
+        params = dict(self.session.result.get("params", {})) if self.session.result else {}
+        params.update(self.editor.param_overrides)   # --param (editor.py)
         try:
             effective, corners, perimeter = opening_geometry(self.editor.model, o, params)
         except Exception as exc:
@@ -586,10 +591,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Chat-enabled NURBS surface editor")
     parser.add_argument("surface", nargs="?")
     parser.add_argument("-r", "--result")
+    parser.add_argument("-p", "--param", action="append", default=[], metavar="NAME=VALUE",
+                        help="solver parameter for every analysis (repeatable), e.g. "
+                             "--param max_overhang=30; solver and mortar_t use the GUI controls")
     args = parser.parse_args(argv)
+    overrides = parse_param_overrides(args.param)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     app.setStyle("Fusion")
     window = MainWindow(Path(args.surface) if args.surface else None, args.result)
+    window.editor.param_overrides = overrides
+    if overrides:
+        window.statusBar().showMessage("--param for every analysis: " + ", ".join(
+            f"{k}={v}" for k, v in overrides.items()))
     window.show()
     app.exec()
 

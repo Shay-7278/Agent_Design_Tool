@@ -5,11 +5,13 @@ from __future__ import division
 import math
 import time
 
+from .close import close_sections, infill_bricks
 from .cra import run_cra
 from .fit import FitError, fit_sections, surface_lean
 from .l0 import settle_counts
 from .l0qp import l0_repair_qp
-from .l1 import l1_repair
+from .l1 import l1_flag_only, l1_repair
+from .opening import extend_paths, find_openings, opening_report
 from .params import DEFAULTS, MM, resolve_params
 from .stages import stage_check
 from .wall import Wall
@@ -21,6 +23,9 @@ def run_check(job, use_cra=True):
     job = {"z_base": float [mm],
            "params": {name: value} (any of params.DEFAULTS; missing/None -> default),
            "sections": [{"points": [[x, y], ...], "closed": bool}, ...] bottom up,
+                       (or, for a course cut in several pieces,
+                        {"pieces": [{"points": ..., "closed": bool}, ...]};
+                        joined and closed by close.close_sections),
            "use_cra": bool (optional, default True)}
 
     CRA (L1) is skipped when use_cra is False or job["use_cra"] is False.
@@ -40,19 +45,33 @@ def run_check(job, use_cra=True):
     unknown = sorted(k for k in given if k not in DEFAULTS)
     if unknown:
         log.append("ignored unknown params: " + ", ".join(unknown))
-    sections = [(sec["points"], sec.get("closed", False)) for sec in job["sections"]]
     result = {"units": "mm", "brickL": p["brickL"], "brickW": p["brickW"],
               "brickH": p["brickH"], "mortar_t": p["mortar_t"], "params": p}
     try:
+        sections, sec_info, sec_log = close_sections(job["sections"], p)
+        log.extend(sec_log)
+        result["sections"] = [{"closed": c["closed"], "pieces": c["pieces"],
+                               "bridges": c["bridges"], "left_out": c["left_out"],
+                               "end_gap": c["end_gap"]} for c in sec_info]
         paths, counts, _joints, info = fit_sections(sections, p)
+        if info.get("switched"):
+            log.append("course(s) closed over an open course or open over a closed one "
+                       "(top or bottom of an opening); their lines follow the surface, not "
+                       "the course below: " + " ".join(str(k) for k in info["switched"]))
         log_fit(paths, info, p, log)
     except FitError as err:
         result.update({"ok": False, "fatal": str(err), "log": log + [str(err)], "frames": [],
                        "bricks": []})
         result["report"] = report(result)
         return result
-    wall = Wall(paths, float(job.get("z_base", 0.0)), p, counts)
-    settle_counts(wall, log)
+    openings = find_openings(paths, p)
+    edges = reach = None
+    if p["corbel"] and any(o["head"] is not None for o in openings):
+        paths, edges, reach = extend_paths(paths, openings, p)
+    wall = Wall(paths, float(job.get("z_base", 0.0)), p, counts, edges, reach)
+    settle_counts(wall, log, openings)
+    op_log, result["openings"] = opening_report(wall, openings)
+    log.extend(op_log)
     counts = [len(row) for row in wall.courses]
     joints = [wall.head_joint(k) for k in range(len(paths))]
     log.append("fit: {} courses, {}-{} bricks per course, mean head joints {:.1f}-{:.1f} mm".format(
@@ -103,6 +122,12 @@ def run_check(job, use_cra=True):
             log.append("L1 pass: " + ("stable as a dry stack" if n_ten == 0 else
                                       "tension within f_t/SF"))
             break
+        if it == p["max_iter"]:
+            # no L1 moves on the last iteration: nothing would check them
+            # (L0) and the result would show unchecked geometry with the
+            # interfaces of the geometry before the moves
+            log.append("stop: max_iter = {} reached".format(p["max_iter"]))
+            break
         moved = l1_repair(wall, cra, log)
         if moved == 0:
             log.append("stop: no brick could be moved further")
@@ -127,10 +152,22 @@ def run_check(job, use_cra=True):
     dropped = [{"course": b.k, "index": b.i, "length": b.length, "frame": frame,
                 "fitted_frame": wall.frame(b, fitted=True), "reason": reason}
                for b, frame, reason in wall.dropped]
+    infill = infill_bricks(wall, sections, sec_info)
+    if infill:
+        log.append("infill: {} brick(s) laid over bridged gaps (not backed by the surface)".format(
+            len(infill)))
+    corbel = wall.corbel_bricks()
+    closing = set(wall.closing.values())
     bricks = []
     for b in wall.bricks():
         l0_fail = sorted(wall.check(b))
         status = b.status
+        if (status == "flagged" and l1_flag_only(b) and not l0_fail and b not in l1_fail
+                and cra["state"] == "solved"):
+            # an L1 move failed once, later moves fixed it (l1.py); only when
+            # the final geometry was solved, else l1_fail is empty and would
+            # hide the bricks still failing L1
+            status = "moved"
         if status != "flagged" and (l0_fail or b in l1_fail):
             status = "failed"
         bricks.append({
@@ -139,6 +176,9 @@ def run_check(job, use_cra=True):
             "deviation": wall.deviation(b), "rotation": math.degrees(b.r - b.r0),
             "notes": b.notes,
             "l0_fail": l0_fail,
+            "infill": b in infill,
+            "corbel": b in corbel,       # corbelled into an opening, past the surface edge
+            "closing": b in closing,     # closes an opening (head ring, over the corbel gap)
         })
     interfaces = []
     for r in cra["interfaces"]:

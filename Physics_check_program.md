@@ -148,8 +148,9 @@ code is 0 on pass and 1 on fail; a fail still writes `result.json`.
    | `head_joint` | float | 15 | Nominal head joint g [mm]. Course 0 follows `baseline.gh`: a full brick flush with each end and a middle-brick count from its length. Courses above it keep head joints near g by adding or removing middle bricks, and use g for the end fill (see `physics_check_workflow.md` step 2) |
    | `min_head`, `max_head` | float | 5 / 25 | Head joint range used when the courses are laid out, on all courses [mm]. `min_head` is also the L0 collision check; `max_head` is not an L0 check. A course 0 or closed course that has to drop a brick on a tight curve may end up with joints over `max_head` (reported) |
    | `end_tol` | float | 50 | Bond layout: a course end further than this from the surface edge [mm] is reported |
-   | `offset_distance` | float | (brickL+head_joint)/2 | Running-bond offset of odd closed courses [mm] |
+   | `offset_distance` | float | (brickL+head_joint)/2 | Running-bond offset of odd closed courses that are not laid over a ring (course 0, or a ring over an open course) [mm]. A ring over a ring is laid over the joints below instead, adding or removing bricks only when its head joints would leave `[min_head, max_head]` |
    | `face_offset` | float | 0 | 0 if the surface is the wall centreline, else ±brickW/2 |
+   | `close_gap` | float | 0 | Join a course's section pieces, and close a course into a ring, across gaps up to this [mm]; 0 = off (longest section curve as cut). Set it above the widest seam gap and below the narrowest opening, e.g. a dome with a seam: 200–300. Bricks over a bridged gap show in `Infill` |
    | `density` | float | 700 | Brick density [kg/m³]; fired clay is ~1800–2000 |
    | `mu` | float | 0.84 | Friction coefficient |
    | `f_t` | float | 0.2e6 | Mortar flexural tensile strength [Pa] |
@@ -161,6 +162,8 @@ code is 0 on pass and 1 on fail; a fail still writes `result.json`.
    | `solver` | str | `rbe` | L1 solver: `rbe` or `cra_penalty` (see the top of this file) |
    | `end_overrun` | float | 1 | Bond layout: an end-fill piece (full brick or half bat) may run past the surface edge by up to this [mm]; 0 = never past the edge |
    | `end_support` | bool | True | Bond layout: an end-fill piece is placed only if it bears on the course below by itself (`min_contact`, `min_balance`); otherwise the fill is cut back from the edge. False = the old fill |
+   | `corbel` | bool | True | Openings: a run of open courses under a ring (a doorway or window head) is closed by corbelling the jamb ends into the opening until one brick of the head ring spans the rest (see [Openings](#openings-corbel-corbel_gap)). False = the head ring is laid by count over the open gap |
+   | `corbel_gap` | float | (1−min_contact)·brickL | Openings: widest gap the closing brick of the head ring may span [mm] (142.5 by default: its bearing `L − gap` is at least `min_contact · L`) |
    | `max_iter` | int | 10 | Outer-loop iterations |
    | `cra_timeout` | float | 300 | Time limit per CRA solve [s]; 0 = no limit |
    | `samples` | int | 200 | Points sampled per section curve |
@@ -182,7 +185,7 @@ code is 0 on pass and 1 on fail; a fail still writes `result.json`.
    from the command line (see [Troubleshooting](#troubleshooting)).
 
 5. Add the outputs: `Frames`, `Bricks`, `Status`, `Deviation`, `InterfacePts`,
-   `InterfaceRatio`, `FittedFrames`, `Report`, `SolveTime`.
+   `InterfaceRatio`, `FittedFrames`, `Infill`, `Report`, `SolveTime`.
 
 ### How the solver command is found
 
@@ -239,6 +242,7 @@ Set `run` back to False before you change inputs, or every change re-runs the so
 | `Report` | Bricks per course (and any course that lost a brick on a tight curve), the head joint range, bond end gaps/overhangs and any end fill cut back by `end_support`, one line per iteration (L0 pass/fail, CRA state, tensioned and failing interfaces), the construction stages, brick counts by status, max deviation, flagged bricks, failing interfaces, then `RESULT: PASS/FAIL` |
 | `Bricks` / `Frames` | Bricks after the checks and repairs |
 | `FittedFrames` | Bricks straight after the fit, before any repair (compare with `Frames`) |
+| `Infill` | Per brick: True if it is laid over a gap bridged by `close_gap`, so not backed by the surface |
 | `Status` | Per brick: `passed`, `moved`, `flagged` (no position within the limits passed) or `failed` (still failing L0 or L1 when the loop stopped) |
 | `Deviation` | Per brick: plan distance from its fitted position [mm] |
 | `InterfacePts` / `InterfaceRatio` | Each CRA interface centroid and `sigma_t / (f_t/SF)`; above 1 fails. With `f_t = 0` the ratio has no finite value, so a tensioned interface shows `sigma_t` in kPa instead (any value above 0 fails) |
@@ -339,6 +343,40 @@ most of them. On the optionA test wall (rbe, `f_t = 0`), no stage needs a held b
 brick 13/0 had to be held at stage 13), and the largest move from the fitted position dropped
 from 31.5 mm to 2.1 mm. Set `end_overrun = 0` and `end_support = False` to get the previous
 layout.
+
+### Openings (`corbel`, `corbel_gap`)
+
+An opening is a run of open courses (each cut as one C-shaped piece whose ends are the jambs)
+under a closed course, the head ring. The opening closes exactly at the head ring, so at the
+drawn door top. The corbel starts below it (`pc/opening.py`):
+
+- **Plan**: a corbel course may step each jamb end at most `end_max_cantilever` (brickL / 4 =
+  47.5 mm) past the course below. A jamb gap G therefore needs about
+  `n = ceil((G − corbel_gap) / (2 · end_max_cantilever))` corbel courses, the last one right
+  under the head ring. The first course of the run never corbels: it has no open course below.
+- **Corbel ends**: the lines of these courses are extended into the opening along a smooth curve
+  across it (tangent to the course at both jambs), so the corbel follows the line the head ring
+  takes. Each end is filled past the surface edge, as far as the cantilever allows and no
+  further than leaves about `corbel_gap` open. The pieces come in fixed lengths, so up to two
+  outer bond bricks may be re-laid to land close to that limit: an optional half bat next to the
+  bond, then full bricks out to the jamb, joints in `[min_head, max_head]`. Every piece must bear
+  on the course below as in `end_support`. If a course steps less than the full cantilever and
+  the gap under the head ring is still wider than `corbel_gap`, the corbel starts one course
+  lower, down to the second course of the run.
+- **Closing brick**: once the gap is at most `corbel_gap`, the head ring is laid as a ring bond
+  over the corbelled course, with the gap counted as one more joint. The brick centred over it
+  is the closing brick. If the gap could not be closed, the head ring is laid by count as before
+  and the report says `NOT closed`.
+- **Report**: one line per opening gives the jamb gap (along the curve and straight), the corbel
+  courses and how far below the door top they start, how far the ends reach past the surface
+  edge on each side, and the gap left with the closing brick's bearing. `physics_result.json`
+  has the same values under `openings`, and per brick `corbel` (runs past the surface edge into
+  the opening) and `closing`.
+
+On a 1500 mm radius cylinder with a 900 mm doorway 12 courses high, the corbel takes 10 courses
+(the estimate is 8, since the fixed piece lengths make some courses step less than 47.5 mm). It
+leaves a 133 mm gap under the head ring, and the wall passes L0 and L1 (rbe, dry stack) without
+moving a brick.
 
 ## 7. Run without Rhino: the surface editor GUI
 

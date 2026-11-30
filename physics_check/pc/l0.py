@@ -105,48 +105,99 @@ def repair_spacing(wall, k):
     return None
 
 
-def settle_counts(wall, log):
+def _settle_course(wall, k, course_log):
+    """Lay and settle course k (see settle_counts); its log lines replace
+    course_log[k]."""
+    log = course_log[k] = []
+    n = wall.counts[k]     # middle-brick count on an open course, total on a closed one
+    b0 = len(wall.courses[k])
+    both_open = k > 0 and not wall.paths[k].closed and not wall.paths[k - 1].closed
+    ring = k > 0 and wall.paths[k].closed and (wall.paths[k - 1].closed or k in wall.ring_gap)
+    if (both_open and wall.place_bond(k)) or (ring and wall.place_ring_bond(k)):
+        # running bond: bricks stay over the joints below; a curve that
+        # makes them collide only shifts joints (no brick is dropped)
+        if wall.course_collides(k):
+            err = repair_spacing(wall, k)
+            if err:
+                log.append(err + " (bond layout: left to the L0 repair)")
+        for b in wall.courses[k]:
+            b.s0, b.u0, b.status = b.s, b.u, "passed"
+            b.st, b.ut, b.r0, b.rt = b.s, b.u, b.r, b.r
+        return
+    while wall.course_collides(k) and repair_spacing(wall, k) and n > 1:
+        n -= 1
+        wall.place_course(k, n, widen=True)
+    for b in wall.courses[k]:
+        b.s0, b.u0, b.status = b.s, b.u, "passed"
+        b.st, b.ut, b.r0, b.rt = b.s, b.u, b.r, b.r
+    if len(wall.courses[k]) != b0:
+        msg = "course {}: {} -> {} bricks (curvature: head joints < min_head)".format(
+            k, b0, len(wall.courses[k]))
+        if wall.widened[k]:
+            msg += "; head joints widened to {:.1f} mm (> max_head {:.0f} mm)".format(
+                wall.head_joint(k), wall.p["max_head"])
+        log.append(msg)
+
+
+def settle_counts(wall, log, openings=()):
     """Part of the fit (step 2): make every course collision-free before the
     checks.  An open course above an open course is laid over the joints
-    below (wall.place_bond).  Other courses (course 0, closed courses, or a
-    course with no joint below on its line) keep the count from fit.py.
+    below (wall.place_bond), and so is a ring above a ring
+    (wall.place_ring_bond).  Other courses (course 0, a ring over an open
+    course or the other way round, or a course with no joint below on its
+    line) keep the count from fit.py.
     Chord bricks on a curve lose head joint on the concave side, so a
     colliding course first has its head joints redistributed within
     [min_head, max_head].  If that fails, a bond course is left to the L0
     repair; a count course drops a brick and is re-spaced over its full
     length, so its ends stay in line with the courses above and below (its
     head joints may then exceed max_head; reported).  The settled positions
-    are the fitted reference."""
+    are the fitted reference.
+
+    Openings (opening.py, with corbel on): the courses from head - plan_n
+    up to under an opening's head ring are laid with corbel ends
+    (wall.place_bond).  On reaching the head, while the gap left under it
+    is wider than corbel_gap and a lower course can still corbel, the
+    corbel starts one course lower and those courses are laid again.  If
+    the gap is then at most corbel_gap, the head ring is bonded over the
+    course below with the gap as a joint (wall.place_ring_bond), else it is
+    laid by count as before.  Sets o["start"], o["gap"], o["closed"]."""
+    p = wall.p
+    openings = [o for o in openings if o["head"] is not None] if p["corbel"] else []
+    course_log = [[] for _ in wall.courses]
+
+    def corbel_from(o, start):
+        o["start"] = start
+        for j in range(o["first"] + 1, o["head"]):
+            (wall.corbel.add if j >= start else wall.corbel.discard)(j)
+
+    for o in openings:
+        corbel_from(o, max(o["first"] + 1, o["head"] - o["plan_n"]))
+    heads = dict((o["head"], o) for o in openings)
     for k in range(len(wall.courses)):
-        n = wall.counts[k]     # middle-brick count on an open course, total on a closed one
-        b0 = len(wall.courses[k])
-        if (k > 0 and not wall.paths[k].closed and not wall.paths[k - 1].closed
-                and wall.place_bond(k)):
-            # running bond: bricks stay over the joints below; a curve that
-            # makes them collide only shifts joints (no brick is dropped)
-            if wall.course_collides(k):
-                err = repair_spacing(wall, k)
-                if err:
-                    log.append(err + " (bond layout: left to the L0 repair)")
-            for b in wall.courses[k]:
-                b.s0, b.u0, b.status = b.s, b.u, "passed"
-                b.st, b.ut, b.r0, b.rt = b.s, b.u, b.r, b.r
-            continue
-        while wall.course_collides(k) and repair_spacing(wall, k) and n > 1:
-            n -= 1
-            wall.place_course(k, n, widen=True)
-        for b in wall.courses[k]:
-            b.s0, b.u0, b.status = b.s, b.u, "passed"
-            b.st, b.ut, b.r0, b.rt = b.s, b.u, b.r, b.r
-        if len(wall.courses[k]) != b0:
-            msg = "course {}: {} -> {} bricks (curvature: head joints < min_head)".format(
-                k, b0, len(wall.courses[k]))
-            if wall.widened[k]:
-                msg += "; head joints widened to {:.1f} mm (> max_head {:.0f} mm)".format(
-                    wall.head_joint(k), wall.p["max_head"])
-            log.append(msg)
+        o = heads.get(k)
+        if o is not None:
+            gap = wall.opening_gap(k - 1)
+            while gap > p["corbel_gap"] + 1e-6 and o["start"] > o["first"] + 1:
+                corbel_from(o, o["start"] - 1)
+                for j in range(o["start"], k):
+                    _settle_course(wall, j, course_log)
+                gap = wall.opening_gap(k - 1)
+            o["gap"] = gap
+            o["closed"] = gap <= p["corbel_gap"] + 1e-6
+            if o["closed"]:
+                wall.ring_gap.add(k)
+        _settle_course(wall, k, course_log)
+    for lines in course_log:
+        log.extend(lines)
+    if wall.ring_change:
+        ch = [(k, c) for k, c in sorted(wall.ring_change.items()) if c]
+        log.append("ring bond: {} ring(s) laid over the joints of the ring below; bricks "
+                   "inserted/removed to keep head joints near head_joint: {}".format(
+                       len(wall.ring_change),
+                       ", ".join("course {} {:+d}".format(k, c) for k, c in ch) if ch else "none"))
     if wall.end_dev:
-        devs = [(d, k, e) for k, ds in wall.end_dev.items() for e, d in zip(("start", "end"), ds)]
+        devs =[(d, k, e) for k, ds in wall.end_dev.items() for e, d in zip(("start", "end"), ds)]
         gap, kg, eg = max(devs)
         hang, kh, eh = min(devs)
         log.append("bond layout: {} course(s) laid over the joints below (end bricks not clipped); "

@@ -10,7 +10,10 @@ from .params import EPS, MM, move_cap
 
 def _toward(wall, b, dir_xy, dist, label):
     """Move b by dist along the plan direction dir_xy, shrinking the step until
-    L0 still passes; flag b if even min_step fails.  Returns True if moved."""
+    L0 still passes; flag b if even min_step fails.  Returns True if moved.
+    Only b is checked: bricks around it that the move breaks are left to the
+    QP L0 repair (l0qp.py), which also moves bricks in groups when no single
+    move frees one (_group_move).  Checking them here blocks most moves."""
     p = wall.p
     if hasattr(wall, "movable") and not wall.movable(b):
         return False
@@ -31,6 +34,71 @@ def _toward(wall, b, dir_xy, dist, label):
         d *= 0.5
     b.flag(label + ": no passing position within the limits")
     return False
+
+
+def l1_flag_only(b):
+    """True when b is flagged only because an L1 tension move found no
+    passing position (no L0 / geometry / sliding flag).  Such a brick is
+    retried in later iterations with l1_stack, since the stack moves of the
+    bricks below shift it, and it is not reported as flagged if it ends up
+    passing (loop.py)."""
+    return b.flagged and any(n.startswith("L1 tension") for n in b.notes) and not any(
+        n.startswith("L0") or n.startswith("L1 sliding") or n.startswith("L1 lintel")
+        or "no load path" in n for n in b.notes)
+
+
+def _movable(wall, b):
+    return not hasattr(wall, "movable") or wall.movable(b)
+
+
+def _stack(wall, b):
+    """b and every brick it carries: the bricks in the courses above that bear
+    (any contact area) on a brick already in the stack.  In running bond this
+    is the load cone above b, widening about one brick per course.  Bricks
+    that may not move (a concealed lintel) are left out and carry nothing on."""
+    stack, layer = [b], set([b])
+    for k in range(b.k + 1, len(wall.courses)):
+        nxt = [c for c in wall.courses[k]
+               if _movable(wall, c) and any(s in layer for s, _a, _cen in wall.supports(c))]
+        if not nxt:
+            break
+        stack.extend(nxt)
+        layer = set(nxt)
+    return stack
+
+
+def _stack_toward(wall, b, dir_xy, dist):
+    """Move b and the stack it carries (_stack) by the same plan vector along
+    dir_xy, so the joints inside the stack keep their geometry and only b's
+    bearing on the course below (and the stack's edges) changes.  The step is
+    halved down to min_step until no brick in the courses from b up has an L0
+    failure it did not have before.  Returns the number of bricks moved
+    (0 = nothing moved, b is not flagged: the caller falls back to _toward)."""
+    p = wall.p
+    ln = math.hypot(*dir_xy)
+    if ln < EPS:
+        return 0
+    dx, dy = dir_xy[0] / ln, dir_xy[1] / ln
+    stack = _stack(wall, b)
+    if len(stack) < 2:
+        return 0
+    start = [(c, c.s, c.u, c.status) for c in stack]
+    # moving the bricks of course j changes the checks of courses j and j + 1
+    region = [c for k in range(b.k, len(wall.courses)) for c in wall.courses[k]]
+    before = dict((c, wall.check(c)) for c in region)
+    d = min(max(dist, p["min_step"]), move_cap(p))
+    while d >= p["min_step"] - 1e-9:
+        for c, s0, u0, _st in start:
+            tx, ty, nx, ny = wall.course_axes(c, s0)
+            wall.move(c, s0 + d * (dx * tx + dy * ty), u0 + d * (dx * nx + dy * ny))
+        if all(wall.check(c) <= before[c] for c in region):
+            for c in stack:
+                c.st, c.ut, c.rt = c.s, c.u, c.r   # the QP L0 repair keeps this move (l0qp.py)
+            return len(stack)
+        for c, s0, u0, st in start:
+            c.s, c.u, c.status = s0, u0, st
+        d *= 0.5
+    return 0
 
 
 def _toward_support(wall, b):
@@ -72,12 +140,13 @@ def l1_repair(wall, cra, log):
                 moved += 1
         return moved
 
+    n_stack = n_carried = 0
     failing = [r for r in cra["interfaces"] if r["fails"]]
     # one move per brick: its worst interface, top-down
     worst = {}
     for r in failing:
         b = r["upper"]
-        if b.k == 0 or b.flagged:
+        if b.k == 0 or (b.flagged and not (p["l1_stack"] and l1_flag_only(b))):
             continue
         if b not in worst or r["ratio"] > worst[b]["ratio"]:
             worst[b] = r
@@ -112,6 +181,14 @@ def l1_repair(wall, cra, log):
         else:
             dist = p["slide_step"]
             direction = _toward_support(wall, b) or (0.0, 0.0)
-        if _toward(wall, b, direction, dist, "L1 tension"):
+        n = _stack_toward(wall, b, direction, dist) if p["l1_stack"] else 0
+        if n:
+            n_stack += 1
+            n_carried += n - 1
             moved += 1
+        elif _toward(wall, b, direction, dist, "L1 tension"):
+            moved += 1
+    if n_stack:
+        log.append("L1: {} failing brick(s) moved together with the bricks they carry "
+                   "({} carried moves)".format(n_stack, n_carried))
     return moved

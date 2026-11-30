@@ -7,6 +7,9 @@ import math
 
 from .geom2d import overlap, overlap_poly, rect_gap
 
+TIE = 1e4   # place_ring_bond: weight of "the joints add up to the ring length"
+W_CLOSE = 10.0   # place_ring_bond: weight holding the closing brick over an opening's gap
+
 
 class Brick(object):
     __slots__ = ("k", "i", "s", "u", "r", "s0", "u0", "r0", "st", "ut", "rt", "length",
@@ -43,9 +46,17 @@ class Wall(object):
     the course's middle-brick count m on an open course, the total on a closed one.
     """
 
-    def __init__(self, paths, z_base, p, counts):
+    def __init__(self, paths, z_base, p, counts, edges=None, reach=None):
         self.p = p
         self.paths = paths
+        # surface edges of each course on its line: (0, length), except on an
+        # open course whose line is extended into an opening (opening.py)
+        self.edges = list(edges) if edges else [(0.0, pa.length) for pa in paths]
+        self.corbel_reach = dict(reach or {})   # {course: how far a corbel end may pass its edge}
+        self.corbel = set()                     # courses laid with corbel ends (place_bond)
+        self.corbel_dev = {}                    # {corbel course: (start, end) as end_dev}
+        self.ring_gap = set()                   # rings bonded over an open course (place_ring_bond)
+        self.closing = {}                       # {ring course: brick centred over the gap}
         self.z_base = z_base
         self.L, self.W, self.H = p["brickL"], p["brickW"], p["brickH"]
         self.pitch = p["brickH"] + p["mortar_t"]
@@ -56,6 +67,8 @@ class Wall(object):
         self.dropped = []                       # bricks removed by the L0 repair (l0qp.py)
         self.end_dev = {}                       # {course: (start, end) deviation [mm]} (place_bond)
         self.bond_change = {}                   # {course: middle bricks inserted (+) / removed (-)}
+        self.ring_change = {}                   # {ring course: bricks inserted (+) / removed (-)
+                                                #  vs the joints below} (place_ring_bond)
         self.end_cut = {}                       # {course: (start, end) end-fill pieces left out
                                                 #  by end_support; a full -> half swap counts 0.5}
         for k, n in enumerate(counts):
@@ -74,7 +87,8 @@ class Wall(object):
 
         Closed course (n = total): n bricks evenly spaced, odd courses
         shifted by offset_distance; widen=True only marks joints past
-        max_head as allowed.
+        max_head as allowed.  Used for a ring on course 0 or over an open
+        course; a ring over a ring is laid by place_ring_bond instead.
         """
         path = self.paths[k]
         L = self.L
@@ -91,7 +105,8 @@ class Wall(object):
         g = self.p["head_joint"]
         odd = k % 2 == 1
         trim = L + g if odd else L + 0.5 * g        # = fit.end_trim(k, p)
-        cell = (path.length - 2.0 * trim) / n
+        e0, e1 = self.edges[k]
+        cell = (e1 - e0 - 2.0 * trim) / n
         self.steps[k] = cell
         self.widened[k] = True
         if odd:
@@ -100,8 +115,8 @@ class Wall(object):
         else:
             end_len = L
             middle = [trim + (i + 0.5) * cell for i in range(n)]
-        placed = ([(0.5 * end_len, end_len)] + [(s, L) for s in middle]
-                  + [(path.length - 0.5 * end_len, end_len)])
+        placed = ([(e0 + 0.5 * end_len, end_len)] + [(e0 + s, L) for s in middle]
+                  + [(e1 - 0.5 * end_len, end_len)])
         self.courses[k] = [Brick(k, i, s, ln) for i, (s, ln) in enumerate(placed)]
 
     def place_bond(self, k):
@@ -136,6 +151,12 @@ class Wall(object):
         instead of hanging over it.  A piece whose outer end runs past the
         end of its contact below by more than end_max_cantilever is cut back
         the same way.  Pieces left out: self.end_cut[k].
+
+        The surface edges are self.edges[k] on the course line (its ends,
+        unless the line is extended into an opening, opening.py).  A corbel
+        course (k in self.corbel) fills its ends past the edge into the
+        opening instead (_corbel_end) and records self.corbel_dev[k] in
+        place of end_dev / end_cut.
 
         Records self.end_dev[k] = (start, end): signed distance of each
         course end from the surface edge [mm] (+ = open gap short of the
@@ -182,33 +203,6 @@ class Wall(object):
             g = max(lo_h, min(hj, (gap - sum(lens)) / len(lens))) if lens else 0.0
             return g, gap - sum(lens) - len(lens) * g
 
-        def lay(start, sign, lens, g):
-            """Centres of the pieces packed outward from the bond edge at
-            start (sign -1 = towards s = 0)."""
-            out, cur = [], start
-            for ln in lens:
-                cur += sign * g
-                out.append((cur + sign * 0.5 * ln, ln))
-                cur += sign * ln
-            return out
-
-        def bears(s, ln, sign):
-            """End piece at s rests on course k - 1 by itself: contact and
-            balance as the L0 check (min_contact, min_balance), and its outer
-            end (sign +1 = towards s = length) runs past the end of its
-            contact by at most end_max_cantilever."""
-            b = Brick(k, -1, s, ln)
-            sup = self.supports(b)
-            tot = sum(a for _c, a, _cen in sup)
-            if tot < p["min_contact"] * ln * self.W:
-                return False
-            ends = self.balance_ends(b)
-            if ends is None or min(ends.values()) < p["min_balance"] - 1e-6:
-                return False
-            cap = p["end_max_cantilever"]
-            cant = 0.5 * ln - ends["t+" if sign > 0 else "t-"]
-            return cap <= 0 or cant <= cap + 1e-6
-
         def end(start, sign, gap):
             """(pieces, leftover, pieces left out) for one end.  With
             end_support on, the fill is cut back from the edge until every
@@ -227,26 +221,131 @@ class Wall(object):
                         cands.append(lens[:n - 1] + [0.5 * L])
             for c in cands:
                 g, dev = spacing(gap, c)
-                pcs = lay(start, sign, c, g)
-                if not p["end_support"] or all(bears(s, ln, sign) for s, ln in pcs):
+                pcs = self._lay(start, sign, c, g)
+                if not p["end_support"] or all(self._bears(k, s, ln, sign) for s, ln in pcs):
                     return pcs, dev, len(lens) - len(c) + 0.5 * sum(
                         1 for a, b in zip(lens, c) if a != b)
             return [], gap, len(lens)
 
-        placed = [(s, L) for s in ss]
-        pcs0, dev0, cut0 = end(ss[0] - 0.5 * L, -1, ss[0] - 0.5 * L)
-        pcs1, dev1, cut1 = end(ss[-1] + 0.5 * L, 1, path.length - (ss[-1] + 0.5 * L))
-        placed += pcs0 + pcs1
+        e0, e1 = self.edges[k]
+        self.end_cut.pop(k, None)
+        self.end_dev.pop(k, None)
+        self.corbel_dev.pop(k, None)
+        if k in self.corbel:
+            rel0, pcs0, dev0 = self._corbel_end(k, ss, -1)
+            rel1, pcs1, dev1 = self._corbel_end(k, ss[rel0:], 1)
+            placed = [(s, L) for s in ss[rel0:len(ss) - rel1]] + pcs0 + pcs1
+            self.corbel_dev[k] = (dev0, dev1)
+        else:
+            placed = [(s, L) for s in ss]
+            pcs0, dev0, cut0 = end(ss[0] - 0.5 * L, -1, ss[0] - 0.5 * L - e0)
+            pcs1, dev1, cut1 = end(ss[-1] + 0.5 * L, 1, e1 - (ss[-1] + 0.5 * L))
+            placed += pcs0 + pcs1
+            if cut0 or cut1:
+                self.end_cut[k] = (cut0, cut1)
+            self.end_dev[k] = (dev0, dev1)
         placed.sort()
-        if cut0 or cut1:
-            self.end_cut[k] = (cut0, cut1)
         self.courses[k] = [Brick(k, i, s, ln) for i, (s, ln) in enumerate(placed)]
         self.counts[k] = len(placed)
         self.steps[k] = ((ss[-1] - ss[0]) / (len(ss) - 1)) if len(ss) > 1 else L + p["head_joint"]
         self.widened[k] = False
-        self.end_dev[k] = (dev0, dev1)
         self.bond_change[k] = change
         return True
+
+    @staticmethod
+    def _lay(start, sign, lens, g):
+        """Centres of the pieces packed outward from the bond edge at start
+        (sign -1 = towards s = 0), each after a joint g: [(s, length)]."""
+        out, cur = [], start
+        for ln in lens:
+            cur += sign * g
+            out.append((cur + sign * 0.5 * ln, ln))
+            cur += sign * ln
+        return out
+
+    def _bears(self, k, s, ln, sign):
+        """End piece of course k at s rests on course k - 1 by itself:
+        contact and balance as the L0 check (min_contact, min_balance), and
+        its outer end (sign +1 = towards s = length) runs past the end of
+        its contact by at most end_max_cantilever."""
+        p = self.p
+        b = Brick(k, -1, s, ln)
+        sup = self.supports(b)
+        tot = sum(a for _c, a, _cen in sup)
+        if tot < p["min_contact"] * ln * self.W:
+            return False
+        ends = self.balance_ends(b)
+        if ends is None or min(ends.values()) < p["min_balance"] - 1e-6:
+            return False
+        cap = p["end_max_cantilever"]
+        cant = 0.5 * ln - ends["t+" if sign > 0 else "t-"]
+        return cap <= 0 or cant <= cap + 1e-6
+
+    def course_tip(self, k, sign, on=None):
+        """Arc position on course `on`'s line (default k) of the outer end
+        of course k's last (sign +1) or first (sign -1) brick."""
+        row = sorted(self.courses[k], key=lambda b: b.s)
+        b = row[-1] if sign > 0 else row[0]
+        cx, cy, tx, ty = self.pose(b)[:4]
+        h = sign * 0.5 * b.length
+        return self.paths[k if on is None else on].nearest((cx + tx * h, cy + ty * h))[0]
+
+    def opening_gap(self, k):
+        """Open course k: straight distance between the outer ends of its
+        last and first bricks [mm] (the gap it leaves at its opening)."""
+        row = sorted(self.courses[k], key=lambda b: b.s)
+        a, b = row[-1], row[0]
+        ax, ay, atx, aty = self.pose(a)[:4]
+        bx, by, btx, bty = self.pose(b)[:4]
+        return math.hypot(ax + atx * 0.5 * a.length - (bx - btx * 0.5 * b.length),
+                          ay + aty * 0.5 * a.length - (by - bty * 0.5 * b.length))
+
+    def _corbel_end(self, k, ss, sign):
+        """Corbel end of open course k on one side (opening.py, step 6):
+        (bond bricks released at that end, pieces [(s, length)], deviation
+        from the surface edge as end_dev, - = into the opening).
+
+        The end steps into the opening as far as allowed: up to
+        end_max_cantilever past the end of course k - 1, and no further than
+        corbel_reach[k] past the surface edge (the gap then left is about
+        corbel_gap).  The end pieces come in fixed lengths, so to land close
+        to that limit up to two of the outermost bond bricks may be released
+        and the stretch re-laid: an optional half bat next to the bond, then
+        full bricks out to the jamb (a cantilevered half bat does not
+        balance), joints in [min_head, max_head].  Of the layouts whose
+        pieces all bear (_bears: contact, balance, cantilever) the one whose
+        end is furthest in wins (to 5 mm), then the fewest released bricks,
+        then joints nearest head_joint.  If none bears: the bond as it is."""
+        p, L = self.p, self.L
+        lo_h, hi_h, hj = p["min_head"], p["max_head"], p["head_joint"]
+        e = self.edges[k][1 if sign > 0 else 0]
+        cap = p["end_max_cantilever"] if p["end_max_cantilever"] > 0 else 0.25 * L
+        tip = self.course_tip(k - 1, sign, on=k)
+        reach = self.corbel_reach.get(k, 0.0)
+        limit = min(tip + cap, e + reach) if sign > 0 else max(tip - cap, e - reach)
+        n = len(ss)
+
+        def bond_edge(m):
+            return (ss[n - 1 - m] if sign > 0 else ss[m]) + sign * 0.5 * L
+
+        cands = [(-round(sign * bond_edge(0) / 5.0), 0, 0.0, 0, [], 0.0)]
+        for m in range(0, min(2, (n - 1) // 2) + 1):
+            gap = sign * (limit - bond_edge(m))
+            for half in (0, 1):
+                for nf in range(0, int(max(gap, 0.0) // (L + lo_h)) + 1):
+                    lens = [0.5 * L] * half + [L] * nf
+                    if not lens or sum(lens) + len(lens) * lo_h > gap + 1e-6:
+                        continue
+                    g = max(lo_h, min(hi_h, (gap - sum(lens)) / len(lens)))
+                    tip_s = bond_edge(m) + sign * (sum(lens) + len(lens) * g)
+                    cands.append((-round(sign * tip_s / 5.0), m, abs(g - hj), m, lens, g))
+        cands.sort(key=lambda c: c[:3])
+        for _key, _m, _dg, m, lens, g in cands:
+            pcs = self._lay(bond_edge(m), sign, lens, g)
+            if all(self._bears(k, s, ln, sign) for s, ln in pcs):
+                tip_s = pcs[-1][0] + sign * 0.5 * pcs[-1][1] if pcs else bond_edge(m)
+                return m, pcs, sign * (e - tip_s)
+        return 0, [], sign * (e - bond_edge(0))
 
     def _bond_middle(self, k, ss, lo_h, hi_h, hj):
         """Middle bricks of a bond course: ss = brick centres over the joints
@@ -321,6 +420,161 @@ class Wall(object):
             if done:
                 break
         return [float(v) for v in s], change
+
+    def place_ring_bond(self, k):
+        """Place closed course k over the head joints of closed course k - 1
+        (course k - 1 must be placed and settled): the running bond of
+        place_bond, on a ring.
+
+        Every joint of the ring below, including the one between its last
+        and first brick, gets a full brick centred over it (the joint's
+        midpoint projected onto course k's line).  A dome's rings shrink
+        (or a flaring wall's grow), so their head joints close (or open)
+        course by course: once they would leave [min_head, max_head], bricks
+        are inserted or removed (_ring_middle) to bring the mean head joint
+        back closest to head_joint, and
+        the centres are moved as little as possible with every head joint in
+        [min_head, max_head].  This replaces the evenly spaced ring shifted by
+        offset_distance (place_course), which only keeps the bond when
+        every ring has the same count.  There are no ends to fill.
+
+        Head ring of an opening (k in self.ring_gap, course k - 1 open and
+        corbelled until its gap is at most corbel_gap, opening.py): the same
+        cyclic bond, with the gap between the last and the first brick of the
+        open course below acting as one more joint.  The brick centred over
+        it is the closing brick (self.closing[k]); it is held at the middle
+        of the gap more firmly than the others are held over their joints.
+
+        Records self.ring_change[k] (bricks inserted (+) / removed (-)).
+        Returns False (and places nothing) if course k is not closed, course
+        k - 1 is neither closed nor an opening's corbelled course, or the
+        course below has fewer than three bricks."""
+        L, path = self.L, self.paths[k]
+        below = sorted(self.courses[k - 1], key=lambda b: b.s)
+        over_gap = not self.paths[k - 1].closed
+        if (not path.closed or len(below) < 3
+                or (over_gap and k not in self.ring_gap)):
+            return False
+        ss = []
+        for a, b in zip(below, below[1:] + below[:1]):
+            ax, ay, atx, aty = self.pose(a)[:4]
+            bx, by, btx, bty = self.pose(b)[:4]
+            ea = (ax + atx * 0.5 * a.length, ay + aty * 0.5 * a.length)
+            sb = (bx - btx * 0.5 * b.length, by - bty * 0.5 * b.length)
+            ss.append(path.nearest((0.5 * (ea[0] + sb[0]), 0.5 * (ea[1] + sb[1])))[0])
+        s_gap = ss[-1] if over_gap else None        # over the pair (last, first): the opening
+        ss.sort()
+        s, change = self._ring_middle(k, ss, heavy=s_gap)
+        self.closing.pop(k, None)
+        ln = path.length
+        self.courses[k] = [Brick(k, i, v, L) for i, v in enumerate(sorted(x % ln for x in s))]
+        if s_gap is not None:
+            def off(b):
+                d = (b.s - s_gap) % ln
+                return min(d, ln - d)
+            self.closing[k] = min(self.courses[k], key=off)
+        self.counts[k] = len(s)
+        self.steps[k] = ln / len(s)
+        self.widened[k] = False
+        self.ring_change[k] = change
+        return True
+
+    def _ring_middle(self, k, ss, heavy=None):
+        """Brick centres of a ring bond: ss = centres over the joints below
+        (arc positions on course k, sorted).  Returns (centres, change).
+        heavy: the centre (one of ss) over an opening's gap: weighted
+        W_CLOSE in the least move, and never the brick removed.
+
+        As _bond_middle, on a ring: the count of the ring below while its
+        mean head joint (the real gap between the brick footprints) stays in
+        [min_head, max_head], else the count whose mean head joint is
+        closest to head_joint (staying >= min_head); an inserted brick in the
+        widest joint, a removed one where its two joints are the tightest,
+        then the least move with every head joint, the one that closes the
+        ring included, in [min_head, max_head].  The closing joint ties all
+        centres together, which plain bounds cannot express, so every joint
+        is a bounded unknown and their sum = the ring length is a row of
+        weight TIE (met to well under 0.01 mm).  If the bounds cannot all be
+        met, the least-squares compromise leaves a joint off and
+        settle_counts' spacing repair takes over."""
+        p, L = self.p, self.L
+        lo_h, hi_h, hj = p["min_head"], p["max_head"], p["head_joint"]
+        ln = self.paths[k].length
+        n0 = len(ss)
+
+        def loss(sa, sb):
+            """arc-length joint minus footprint joint between centres sa < sb"""
+            return (sb - sa - L) - rect_gap(self.footprint(Brick(k, 0, sa, L)),
+                                            self.footprint(Brick(k, 0, sb, L)))
+
+        def cyc_gaps(vals):
+            return [vals[i + 1] - vals[i] for i in range(len(vals) - 1)] + [vals[0] + ln - vals[-1]]
+
+        gaps = cyc_gaps(ss)
+        c_mean = sum(loss(a, a + g) for a, g in zip(ss, gaps)) / n0
+
+        def mean(n):
+            return ln / n - L - c_mean                   # mean footprint joint
+
+        if lo_h - 1e-9 <= mean(n0) <= hi_h + 1e-9:
+            change = 0      # as the odd open courses: keep the count while it fits, so the
+                            # bond is only disturbed where the ring really has to change
+        else:
+            best = min(range(3, 2 * n0 + 1), key=lambda n: (mean(n) < lo_h - 1e-9, abs(mean(n) - hj)))
+            change = best - n0
+
+        items = [[s, W_CLOSE if heavy is not None and s == heavy else 1.0] for s in ss]
+        W_NEW = 0.25
+        for _ in range(max(change, 0)):
+            g = cyc_gaps([it[0] for it in items])
+            i = max(range(len(g)), key=lambda q: g[q])
+            items.insert(i + 1, [items[i][0] + 0.5 * g[i], W_NEW])   # may pass ln: kept unwrapped
+        for _ in range(max(-change, 0)):
+            n = len(items)
+            vals = [it[0] for it in items]
+            span = [(vals[(j + 1) % n] + (ln if j == n - 1 else 0.0))
+                    - (vals[j - 1] - (ln if j == 0 else 0.0)) for j in range(n)]
+            del items[min((j for j in range(n) if items[j][1] != W_CLOSE),
+                          key=lambda j: span[j])]
+
+        import numpy as np
+        from scipy.optimize import lsq_linear
+        n = len(items)
+        t = np.array([it[0] for it in items])
+        w = np.array([it[1] for it in items])
+        # x = (s_0, d_1 .. d_n): s_i = s_0 + d_1 + .. + d_i, d = L + arc joint,
+        # d_n the joint that closes the ring.  Rows: the weighted moves, then
+        # one heavily weighted row d_1 + .. + d_n = ring length.
+        A = np.zeros((n + 1, n + 1))
+        A[:n, 0] = 1.0
+        A[:n, 1:n] = np.tril(np.ones((n, n - 1)), -1)
+        A[:n] *= w[:, None]
+        A[n, 1:] = TIE
+        b = np.r_[t * w, TIE * ln]
+        s = t.copy()
+        for _ in range(4):
+            c = np.array([loss(s[i], s[i + 1]) for i in range(n - 1)] + [loss(s[-1], s[0] + ln)])
+            lb = np.r_[-np.inf, L + lo_h + c]
+            ub = np.r_[np.inf, L + hi_h + c]
+            res = lsq_linear(A, b, bounds=(lb, ub))
+            s_new = res.x[0] + np.r_[0.0, np.cumsum(res.x[1:n])]
+            done = np.max(np.abs(s_new - s)) < 0.1
+            s = s_new
+            if done:
+                break
+        return [float(v) for v in s], change
+
+    def corbel_bricks(self):
+        """Bricks of the corbel courses that run past the surface edge into
+        the opening by more than end_overrun."""
+        tol = self.p["end_overrun"] + 1e-6
+        out = set()
+        for k in self.corbel:
+            e0, e1 = self.edges[k]
+            for b in self.courses[k]:
+                if b.s - 0.5 * b.length < e0 - tol or b.s + 0.5 * b.length > e1 + tol:
+                    out.add(b)
+        return out
 
     def course_collides(self, k):
         """True if any two bricks of course k are closer than min_head

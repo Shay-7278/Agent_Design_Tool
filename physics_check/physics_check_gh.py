@@ -32,16 +32,26 @@ Component inputs (GhPython):
                      to keep joints near g, ends filled with full bricks or
                      half bats (joints g, down to min_head where tight).
                      Closed courses: the count whose head joint is closest to
-                     g within [min_head, max_head]
+                     g within [min_head, max_head]; a ring over a ring is laid
+                     over the joints below (bricks added/removed only when
+                     its joints would leave [min_head, max_head])
     min_head:        Minimum head joint [mm], default 5.  Also the L0
                      collision check
     max_head:        Maximum head joint [mm], default 25.  Used when the
                      courses are laid out (all courses); not an L0 check
     offset_distance: Running-bond offset of odd closed courses along the
-                     course [mm], default (brickL + head_joint) / 2
+                     course [mm], default (brickL + head_joint) / 2.  Only for
+                     rings not laid over a ring (course 0, or a ring over an
+                     open course)
     face_offset:     0 if the surface is the wall centreline; otherwise the
                      signed offset [mm] from the surface to the centreline
                      (+/- brickW/2), positive towards the section's +X side
+    close_gap:       Join a course's section pieces, and close a course into a
+                     ring, across gaps up to this [mm], default 0 = off (the
+                     longest section curve as cut).  Set it above the widest
+                     seam gap and below the narrowest opening (doorway).  Gaps
+                     are bridged by a smooth curve; bricks over them are
+                     marked in the Infill output
     density:         Brick density [kg/m3], default 1900 (fired clay is
                      ~1800-2000; the tension demand scales with it)
     mu:              Friction coefficient, default 0.84
@@ -108,6 +118,8 @@ Component outputs:
                      tensile stress sigma_t in kPa instead (any value > 0
                      fails); interfaces without tension show 0
     FittedFrames:    Brick planes straight after the fit (step 2)
+    Infill:          Per brick: True if it is laid over a gap bridged by
+                     close_gap (not backed by the surface)
     Report:          Text summary (iterations, failures, flagged bricks,
                      solver time)
     SolveTime:       Solver time summary: total run time as seen by the
@@ -129,11 +141,11 @@ import os
 # (the solver logs any name it does not know).
 PARAM_NAMES = (
     "brickL", "brickW", "brickH", "mortar_t", "head_joint", "min_head", "max_head",
-    "offset_distance", "face_offset", "density", "mu", "f_t", "SF", "max_overhang",
+    "offset_distance", "face_offset", "close_gap", "density", "mu", "f_t", "SF", "max_overhang",
     "min_contact", "min_balance", "max_iter", "move_step", "max_move",
-    "min_step", "slide_step", "nmax", "tmax", "amin", "cra_timeout", "solver",
+    "min_step", "slide_step", "l1_stack", "nmax", "tmax", "amin", "cra_timeout", "solver",
     "qp_trust", "qp_max_iter", "max_rotation", "qp_smooth",
-    "end_tol", "end_overrun", "end_support", "end_max_cantilever",
+    "end_tol", "end_overrun", "end_support", "end_max_cantilever", "corbel", "corbel_gap",
 )
 SOLVERS = ("cra_penalty", "rbe")   # pc/params.py SOLVERS
 BRICK_H = 57.0     # pc/params.py default brickH [mm]
@@ -267,14 +279,14 @@ def gh_main(g):
         params["solver"] = str(params["solver"]).strip().lower()
         if params["solver"] not in SOLVERS:
             err = {k: [] for k in ("Frames", "Bricks", "Status", "Deviation", "InterfacePts",
-                                   "InterfaceRatio", "FittedFrames")}
+                                   "InterfaceRatio", "FittedFrames", "Infill")}
             err["Report"] = "solver must be one of: " + ", ".join(SOLVERS)
             err["SolveTime"] = ""
             return err
     brickH = float(params.get("brickH", BRICK_H))
     mortar_t = float(params.get("mortar_t", MORTAR_T))
     out = {"Frames": [], "Bricks": [], "Status": [], "Deviation": [], "InterfacePts": [],
-           "InterfaceRatio": [], "FittedFrames": [], "Report": "Set run to True",
+           "InterfaceRatio": [], "FittedFrames": [], "Infill": [], "Report": "Set run to True",
            "SolveTime": ""}
 
     srf = g.get("surface")
@@ -307,12 +319,21 @@ def gh_main(g):
         if not crvs:
             out["Report"] = "course {}: the surface has no section at z = {:.1f}".format(k, z_base + zc)
             return out
-        crv = max(crvs, key=lambda c: c.GetLength())
-        ts = crv.DivideByCount(samples, True)
-        pts = [crv.PointAt(t) for t in ts]
-        if not crv.IsClosed:
-            pts.append(crv.PointAtEnd)
-        sections.append({"points": [[q.X, q.Y] for q in pts], "closed": bool(crv.IsClosed)})
+        pieces = []
+        for crv in sorted(crvs, key=lambda c: c.GetLength(), reverse=True):
+            ts = crv.DivideByCount(samples, True)
+            if not ts:
+                continue
+            pts = [crv.PointAt(t) for t in ts]
+            if not crv.IsClosed:
+                pts.append(crv.PointAtEnd)
+            pieces.append({"points": [[q.X, q.Y] for q in pts], "closed": bool(crv.IsClosed)})
+        if not pieces:
+            out["Report"] = "course {}: the surface has no section at z = {:.1f}".format(k, z_base + zc)
+            return out
+        # one curve: the plain format; several: all of them, joined and closed
+        # by the solver (close_gap, pc/close.py)
+        sections.append(pieces[0] if len(pieces) == 1 else {"pieces": pieces})
 
     use_cra = g.get("use_cra")
     use_cra = True if use_cra is None else bool(use_cra)
@@ -383,6 +404,7 @@ def gh_main(g):
         out["Status"].append(b["status"])
         out["Deviation"].append(b["deviation"])
         out["FittedFrames"].append(plane(b["fitted_frame"]))
+        out["Infill"].append(bool(b.get("infill", False)))
     for i in result.get("interfaces", []):
         out["InterfacePts"].append(rg.Point3d(*i["centroid"]))
         out["InterfaceRatio"].append(interface_value(i))
@@ -406,5 +428,6 @@ if __name__ == "__main__":
         InterfacePts = _o["InterfacePts"]
         InterfaceRatio = _o["InterfaceRatio"]
         FittedFrames = _o["FittedFrames"]
+        Infill = _o["Infill"]
         Report = _o["Report"]
         SolveTime = _o["SolveTime"]

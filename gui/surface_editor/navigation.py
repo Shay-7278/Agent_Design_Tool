@@ -10,7 +10,9 @@ def orbit(camera, dx, dy):
     radius = max(float(np.linalg.norm(offset)), 1e-6)
     azimuth = math.atan2(offset[1], offset[0])-math.radians(dx*.35)
     elevation = math.asin(np.clip(offset[2]/radius, -1, 1))+math.radians(dy*.35)
-    elevation = np.clip(elevation, math.radians(-89), math.radians(89))
+    # Stay >2.6 deg off vertical: VTK treats view-up within that of the view
+    # direction as parallel and resets it (with a warning) on camera resets.
+    elevation = np.clip(elevation, math.radians(-85), math.radians(85))
     camera.position = focal + radius*np.array([math.cos(elevation)*math.cos(azimuth),
                                               math.cos(elevation)*math.sin(azimuth), math.sin(elevation)])
     camera.up = (0, 0, 1)
