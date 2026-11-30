@@ -11,7 +11,8 @@ one brick of the head ring to span it:
   jamb gap: the length of a smooth curve across the opening (close.bridge,
   tangent to the course at both jambs) and the straight distance.
 * corbel plan: a corbel course may step each jamb end at most
-  c = end_max_cantilever past the course below, so a gap G needs about
+  c = end_max_cantilever past the course below (0 = no limit beyond
+  balance: c = brickL / 2 - min_balance), so a gap G needs about
   n = ceil((G - corbel_gap) / (2 c)) corbel courses, the last one right
   under the head; corbel_gap = (1 - min_contact) * brickL is the widest
   gap the closing brick can span with (L - gap) >= min_contact * L of
@@ -34,6 +35,7 @@ from __future__ import division
 import math
 
 from .close import bridge
+from .params import cantilever_step
 
 AIM_MARGIN = 10.0   # corbel ends aim this much inside corbel_gap [mm]
 
@@ -79,7 +81,7 @@ def find_openings(paths, p):
     (corbel courses estimated from the width)}]."""
     out = []
     n, k = len(paths), 0
-    c = p["end_max_cantilever"] if p["end_max_cantilever"] > 0 else 0.25 * p["brickL"]
+    c = cantilever_step(p)
     while k < n:
         if paths[k].closed:
             k += 1
@@ -114,7 +116,7 @@ def extend_paths(paths, openings, p):
     out = list(paths)
     edges = [(0.0, pa.length) for pa in paths]
     reach = {}
-    c = p["end_max_cantilever"] if p["end_max_cantilever"] > 0 else 0.25 * p["brickL"]
+    c = cantilever_step(p)
     for o in openings:
         for k in corbel_courses(o):
             path = paths[k]

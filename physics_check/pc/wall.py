@@ -6,6 +6,7 @@ from __future__ import division
 import math
 
 from .geom2d import overlap, overlap_poly, rect_gap
+from .params import cantilever_step
 
 TIE = 1e4   # place_ring_bond: weight of "the joints add up to the ring length"
 W_CLOSE = 10.0   # place_ring_bond: weight holding the closing brick over an opening's gap
@@ -319,7 +320,7 @@ class Wall(object):
         p, L = self.p, self.L
         lo_h, hi_h, hj = p["min_head"], p["max_head"], p["head_joint"]
         e = self.edges[k][1 if sign > 0 else 0]
-        cap = p["end_max_cantilever"] if p["end_max_cantilever"] > 0 else 0.25 * L
+        cap = cantilever_step(p)
         tip = self.course_tip(k - 1, sign, on=k)
         reach = self.corbel_reach.get(k, 0.0)
         limit = min(tip + cap, e + reach) if sign > 0 else max(tip - cap, e - reach)

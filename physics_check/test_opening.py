@@ -7,6 +7,7 @@ import math
 import unittest
 
 from pc.loop import run_check
+from pc.params import cantilever_step
 from test_close import ring_with_gap
 
 
@@ -43,8 +44,11 @@ class OpeningTests(unittest.TestCase):
         self.assertLessEqual(op["gap"], self.res["params"]["corbel_gap"] + 1e-6)
         self.assertIsNotNone(op["corbel"])
         self.assertEqual(op["corbel"][1], 11)              # up to the course under the head
-        # about ceil((900 - 142.5) / 95) = 8 courses; a course may step less than 47.5 mm
-        self.assertGreaterEqual(op["corbel_courses"], 8)
+        # about ceil((900 - corbel_gap) / (2 c)) courses, c = cantilever_step (85 mm with
+        # end_max_cantilever = 0: 5 courses; 47.5 mm: 8); a course may step less than c
+        c = cantilever_step(self.res["params"])
+        plan = int(math.ceil((900 - self.res["params"]["corbel_gap"]) / (2 * c)))
+        self.assertGreaterEqual(op["corbel_courses"], plan)
         self.assertLessEqual(op["corbel_courses"], 11)
         self.assertGreater(min(op["reach"]), 0.5 * (900 - 150) - 20)
 

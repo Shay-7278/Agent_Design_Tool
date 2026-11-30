@@ -61,9 +61,11 @@ DEFAULTS = {
     "end_support": True,       # bond layout: an end-fill piece must bear on the course below by
                                # itself (min_contact, min_balance), else the fill is cut back from
                                # the edge (full -> half bat, or left out); False = old fill
-    "end_max_cantilever": None,  # bond layout (end_support): how far an end-fill piece may run past
-                               # the end of its contact with the course below, along the course
-                               # [mm]; None -> brickL / 4; <= 0 = no limit
+    "end_max_cantilever": 0.0,  # bond layout (end_support) and corbels: how far an end piece may run
+                               # past the end of its contact with the course below, along the
+                               # course [mm]; 0 (or None) = no limit beyond balance (its centre
+                               # stays min_balance inside its bearing, so at most brickL / 2 -
+                               # min_balance; see cantilever_step)
     "corbel": True,            # openings (opening.py): a run of open courses under a closed one
                                # (a doorway head) is closed by corbelling: the jamb ends step into
                                # the opening, each course by at most end_max_cantilever, until a
@@ -86,7 +88,7 @@ DEFAULTS = {
                                # "milp" = the fewest (MILP, can hit stage_milp_time on big
                                # walls); "all" = the upper brick of every tensioned interface
     "stage_milp_time": 30.0,   # time limit per stage of the "milp" hold search [s]
-    "stage_fit": True,         # construction-aware fit (fit.clamp_paths): build the course
+    "stage_fit": False,        # construction-aware fit (fit.clamp_paths): build the course
                                # lines so that, at every point, the courses above any course
                                # keep their centre over its bed while the wall goes up (the
                                # lean may not keep adding up in one direction)
@@ -94,6 +96,17 @@ DEFAULTS = {
 }
 
 SOLVERS = ("cra_penalty", "rbe")
+
+
+def cantilever_step(p):
+    """How far an end piece may step past the course below [mm]:
+    end_max_cantilever, or with 0 (no limit) the balance limit brickL / 2 -
+    min_balance, which wall._bears enforces through the balance check
+    anyway.  Used where a step length is needed (corbel planning and corbel
+    ends), so 0 means the same as in the end fill."""
+    if p["end_max_cantilever"] > 0:
+        return p["end_max_cantilever"]
+    return max(0.0, 0.5 * p["brickL"] - p["min_balance"])
 
 
 def move_cap(p):
@@ -159,8 +172,8 @@ def resolve_params(given):
         p["max_overhang"] = 0.5 * p["brickW"]
     if p["max_move"] is None or p["max_move"] < 0:
         p["max_move"] = 0.0
-    if p["end_max_cantilever"] is None:
-        p["end_max_cantilever"] = 0.25 * p["brickL"]
+    if p["end_max_cantilever"] is None or p["end_max_cantilever"] < 0:
+        p["end_max_cantilever"] = 0.0          # no limit (cantilever_step)
     if p["corbel_gap"] is None:
         p["corbel_gap"] = (1.0 - p["min_contact"]) * p["brickL"]
     for k in ("offset_distance", "max_overhang", "max_move", "end_max_cantilever", "corbel_gap"):
