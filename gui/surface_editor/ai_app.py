@@ -22,6 +22,8 @@ from .model import NurbsModel
 from .topology import closed_u
 from .providers import ENV_KEYS, URLS, Provider, ProviderConfig
 from .session import DesignSession, run_analysis
+from . import ai_settings
+from .wall_view import LEGEND, MARKER_COLOR, MARKER_LABEL, STATUS_COLORS
 from .navigation import UprightNavigation
 from .openings import geometry as opening_geometry, resized as resized_opening
 
@@ -99,10 +101,21 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("Model", self.model)
         form.addRow("API base URL", self.endpoint)
         form.addRow("API key", self.key)
+        self.forget_key = QtWidgets.QPushButton("Forget saved settings for this provider")
+        self.forget_key.setToolTip("Delete the stored API key (Windows Credential Manager) and the remembered model / URL")
+        form.addRow("", self.forget_key)
         layout.addLayout(form)
+        saved = ai_settings.load()
+        if saved["provider"] in URLS:
+            self.provider.setCurrentText(saved["provider"])
         self.provider.currentTextChanged.connect(self._provider_changed)
         self._provider_changed(self.provider.currentText())
-        privacy = QtWidgets.QLabel("Chat sends prompts, control points and requested analysis summaries to the selected API. Keys stay in memory.")
+        self.forget_key.clicked.connect(self._forget_settings)
+        where = ("Keys are saved in Windows Credential Manager" if ai_settings.key_store_available()
+                 else "Keys stay in memory (install the keyring package to save them)")
+        privacy = QtWidgets.QLabel("Chat sends prompts, control points and requested analysis summaries to the selected API. "
+                                   f"{where}; provider, model and URL in your user profile.")
+        privacy.setToolTip(str(ai_settings.settings_path()))
         privacy.setWordWrap(True)
         privacy.setStyleSheet("color: #64748b; font-size: 11px;")
         layout.addWidget(privacy)
@@ -111,6 +124,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.analysis_label.setWordWrap(True)
         self.analysis_label.setStyleSheet("background: #e8eef5; color: #17324d; border-radius: 6px; padding: 10px;")
         layout.addWidget(self.analysis_label)
+        legend = QtWidgets.QLabel(self._legend_html())
+        legend.setWordWrap(True)
+        legend.setStyleSheet("color: #243b53; font-size: 11px; padding: 2px 0 4px 0;")
+        layout.addWidget(legend)
         controls = QtWidgets.QHBoxLayout()
         self.solver = QtWidgets.QComboBox()
         self.solver.addItems(["rbe", "cra_penalty"])
@@ -156,19 +173,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.navigation = UprightNavigation(self.plotter)
         self.plotter.set_background("#f4f7fa")
         # The embedded window supplies its own save/analyze controls.
-        self.plotter.add_text("Right-drag: orbit · Shift+right-drag: pan · Wheel: zoom\nDrag handles to edit · Ctrl+Z: undo · Ctrl+Y: redo",
+        self.plotter.add_text("Right-drag: orbit · Shift+right-drag: pan · Wheel: zoom · Drag handles to edit\n"
+                              "Keys (click the 3D view first):  V: toggle wall · A: generate + analyze\n"
+                              "X / Y / Z: lock drag to that axis · G: free drag · Ctrl+Z: undo · Ctrl+Y: redo",
                               name="help", position="upper_left", font_size=10, color="#243b53")
         toolbar = self.addToolBar("Design")
         toolbar.setMovable(False)
         for label, callback in (("Open surface…", self.open_surface),
-                                ("Undo (Ctrl+Z)", self.editor.undo), ("Redo (Ctrl+Y)", self.editor.redo),
                                 ("Window…", self.opening_dialog),
                                 ("New flat wall…", self.new_flat_dialog),
                                 ("New shelter…", self.new_shelter_dialog),
-                                ("Add control points…", self.add_control_points),
                                 ("Rebuild grid…", self.rebuild_dialog),
                                 ("Reset surface", self.editor.reset),
-                                ("Toggle wall", self.editor.toggle_wall), ("Reset view", self.reset_view),
+                                ("Toggle wall (V)", self.editor.toggle_wall), ("Reset view", self.reset_view),
                                 ("Top view", self.plotter.view_xy),
                                 ("View from below", lambda: self.plotter.view_xy(negative=True)),
                                 ("Toggle handles", self.editor.toggle_handles),
@@ -423,10 +440,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chat.ensureCursorVisible()
 
     def _provider_changed(self, name):
-        self.endpoint.setText(URLS[name])
-        self.key.clear()
+        saved = ai_settings.load()["providers"].get(name, {})
+        self.endpoint.setText(saved.get("base_url") or URLS[name])
+        self.key.setText(ai_settings.get_key(name))
         self.key.setPlaceholderText(f"Or environment variable {ENV_KEYS[name]}")
-        self.model.setText(os.getenv({"OpenAI": "OPENAI_MODEL", "Anthropic": "ANTHROPIC_MODEL", "Gemini": "GEMINI_MODEL", "OpenAI-compatible": "AI_MODEL"}[name], ""))
+        self.model.setText(saved.get("model") or os.getenv({"OpenAI": "OPENAI_MODEL", "Anthropic": "ANTHROPIC_MODEL", "Gemini": "GEMINI_MODEL", "OpenAI-compatible": "AI_MODEL"}[name], ""))
+
+    def _remember_settings(self):
+        """Save the connection used for a chat request (key in the credential store)."""
+        name = self.provider.currentText()
+        ai_settings.remember(name, self.model.text().strip(), self.endpoint.text().strip())
+        key = self.key.text().strip()
+        if key and key != ai_settings.get_key(name):
+            ai_settings.set_key(name, key)
+
+    def _forget_settings(self):
+        name = self.provider.currentText()
+        ai_settings.forget(name)
+        self._provider_changed(name)
+        self.append("Connection", f"Saved settings for {name} deleted.")
+
+    @staticmethod
+    def _legend_html():
+        def swatch(color):
+            c = QtGui.QColor(color).name()
+            return f'<span style="background:{c}; color:{c};">&nbsp;&nbsp;&nbsp;&nbsp;</span>'
+        cells = [f"{swatch(STATUS_COLORS[key])}&nbsp; {label}" for key, label in LEGEND]
+        rows = "".join(f"<tr><td>{a}</td><td>&nbsp;&nbsp;{b}</td></tr>" for a, b in zip(cells[::2], cells[1::2]))
+        dot = QtGui.QColor(MARKER_COLOR).name()
+        rows += (f'<tr><td colspan="2"><span style="color:{dot}; font-weight:700;">&nbsp;&#9679;&nbsp;</span>'
+                 f'&nbsp; {MARKER_LABEL}</td></tr>')
+        return f"<b>Brick colours</b><table cellspacing='1'>{rows}</table>"
 
     def _solver_changed(self, name):
         self.editor.solver = name
@@ -467,6 +511,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self.append("Connection", str(exc))
             return
+        self._remember_settings()
         self.input.clear()
         self.append("You", text)
         self._set_busy(True)
@@ -518,7 +563,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.append("Tool · " + record["tool"], r["error"])
         elif record["tool"] == "set_opening":
             self.report_opening(r)
-        elif record["tool"] in ("edit_surface", "add_control_points", "undo_edit", "redo_edit",
+        elif record["tool"] in ("edit_surface", "undo_edit", "redo_edit",
                                 "rebuild_surface", "new_flat_surface", "new_shelter_surface", "remove_opening"):
             self.append("Tool · " + record["tool"], f"Completed. Surface revision {r['revision']}.")
         else:
@@ -595,22 +640,6 @@ class MainWindow(QtWidgets.QMainWindow):
         text.setReadOnly(True)
         layout.addWidget(text)
         dialog.exec()
-
-    def add_control_points(self):
-        choices = ["Along the wall", "Up the height"]
-        choice, ok = QtWidgets.QInputDialog.getItem(self, "Add control points", "Direction", choices, 0, False)
-        if not ok:
-            return
-        per_span, ok = QtWidgets.QInputDialog.getInt(
-            self, "Add control points", "New control points per existing span (shape is unchanged)", 1, 1, 4)
-        if not ok:
-            return
-        try:
-            self.editor.add_control_points(choices.index(choice), per_span)
-        except Exception as exc:
-            self.append("Control points", str(exc))
-            return
-        self.append("Control points", f"Control grid is now {self.editor.n} × {self.editor.m}. Surface shape unchanged.")
 
     def save_as(self):
         initial = self.editor.model.path.with_name(self.editor.model.path.stem + "_edited.3dm")

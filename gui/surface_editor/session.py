@@ -111,7 +111,6 @@ class DesignSession:
 
     def execute(self, name, args):
         fields = {"get_surface_state": set(), "edit_surface": {"expected_revision", "operations"},
-                  "add_control_points": {"expected_revision", "direction", "per_span"},
                   "undo_edit": {"expected_revision"}, "redo_edit": {"expected_revision"},
                   "rebuild_surface": {"expected_revision", "count_u", "count_v", "mode", "tolerance_mm"},
                   "new_flat_surface": {"expected_revision", "width_mm", "height_mm", "count_u", "count_v"},
@@ -183,14 +182,6 @@ class DesignSession:
             self.editor.apply_control_points(candidate)
             return {"revision": self.revision, "applied": True, "analysis_status": self.analysis_status(),
                     "note": "Control-cage deformation applied; structural performance has not been checked."}
-        if name == "add_control_points":
-            self.check_revision(args["expected_revision"])
-            if args["direction"] not in ("width", "height"):
-                raise ValueError("direction must be width or height")
-            self.editor.add_control_points(0 if args["direction"] == "width" else 1, args["per_span"])
-            return {"revision": self.revision, "grid_shape": list(self.editor.cps.shape[:2]),
-                    "note": "Surface shape unchanged, but control-point indices changed. "
-                            "Call get_surface_state before set_points or index-based edits."}
         if name == "undo_edit":
             self.check_revision(args["expected_revision"])
             if not self.editor.undo_stack:

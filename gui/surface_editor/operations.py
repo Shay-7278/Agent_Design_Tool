@@ -117,7 +117,7 @@ All operations can preserve the outside rows/columns with keep_boundary.
                     count = out.shape[0] if a == 0 else out.shape[1]
                     if cycles > (count - 1) / 2:
                         raise ValueError(f"wave too detailed for {count} control points along {axis}; "
-                                         "use fewer cycles or add_control_points first")
+                                         "use fewer cycles or add control points first (rebuild_surface mode='refine')")
                     phase = np.deg2rad(number(op.get("phase_degrees", 0), "phase_degrees", -360, 360))
                     weight = 1.0
                     if "fade_height" in op:

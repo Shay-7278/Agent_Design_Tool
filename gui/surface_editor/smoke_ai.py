@@ -52,6 +52,10 @@ def main():
     original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     app.setStyle("Fusion")
+    # keep the user's saved chat settings and Credential Manager untouched
+    profile = tempfile.TemporaryDirectory()
+    for p in (patch.dict("os.environ", {"APPDATA": profile.name}), patch.object(ai_app.ai_settings, "_keyring", lambda: None)):
+        p.start()
     window = ai_app.MainWindow(source)
     try:
         window.show()
@@ -83,7 +87,8 @@ def main():
         np.testing.assert_allclose(window.editor.cps, before)
         print("PASS shared manual/AI undo and revisions", flush=True)
         surface_before = window.editor.model.evaluate(40, 40)
-        window.editor.add_control_points(0, 3)
+        window.session.execute("rebuild_surface", {"expected_revision": window.session.revision, "count_u": 15,
+                                                   "count_v": 6, "mode": "refine", "tolerance_mm": .01})
         assert window.editor.cps.shape == (15, 6, 3)
         assert len(window.plotter.widgets.sphere_widgets) == 15 * 6
         assert np.abs(window.editor.model.evaluate(40, 40) - surface_before).max() < 1e-6
@@ -95,7 +100,7 @@ def main():
         assert window.editor.cps.shape == (6, 6, 3)
         assert len(window.plotter.widgets.sphere_widgets) == 36
         np.testing.assert_allclose(window.editor.cps, before)
-        print("PASS add control points: handles rebuilt, shape kept, drag and undo", flush=True)
+        print("PASS refine grid (Rebuild grid): handles rebuilt, shape kept, drag and undo", flush=True)
         with tempfile.TemporaryDirectory() as tmp:
             saved = window.editor.model.save(Path(tmp) / "edited.3dm", backup=False)
             np.testing.assert_allclose(NurbsModel.load(saved).control_points(), before)

@@ -423,26 +423,6 @@ class SurfaceEditor:
         self.plotter.render()
         self._status("handles shown" if self.handles_visible else "handles hidden (toggle again to edit by dragging)")
 
-    def add_control_points(self, direction: int, per_span: int) -> None:
-        """Insert knots along U (0) or V (1): more handles, identical surface."""
-        state = self._snapshot()
-        try:
-            self.model.insert_knots(direction, per_span)
-            if max(self.model.shape) > MAX_CPS:
-                raise ValueError(f"that would exceed {MAX_CPS} control points in one direction")
-        except Exception:
-            self.model._srf = rhino3dm.CommonObject.Decode(state["surface"])
-            raise
-        self._push_undo(state)
-        self.cps = self.model.control_points()
-        self.drag_index = None
-        self.last_event = 0.0
-        self._reset_scales()
-        self._build_cage()
-        self._sync_scene()
-        self.plotter.render()
-        self._status(f"control grid now {self.n} x {self.m}")
-
     def undo(self) -> None:
         if not self.undo_stack:
             self._status("nothing to undo")

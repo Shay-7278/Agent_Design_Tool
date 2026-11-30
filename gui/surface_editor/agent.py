@@ -4,7 +4,7 @@ import json
 SYSTEM = """You are a conversational surface-design assistant inside a NURBS wall editor.
 Use tools for requested edits, not Python code or imagined changes. You can compose general
 deformations and explicit control-point positions; wave is only one available operation.
-Read the latest surface state before editing. Use its revision in edit_surface, add_control_points, rebuild_surface, new_flat_surface, new_shelter_surface,
+Read the latest surface state before editing. Use its revision in edit_surface, rebuild_surface, new_flat_surface, new_shelter_surface,
 undo_edit and redo_edit.
 Manual changes may happen while you think: on revision conflict, inspect again and reassess.
 Coordinates are mm. Local vectors are [width, depth, height], fixed when the file was loaded.
@@ -14,10 +14,11 @@ Use one edit_surface batch per design change so undo is predictable. Changes are
 to the current cage; do not claim a parametric modifier history. For 'half as strong', use
 the prior operation's actual displacement or inspect coordinates; do not add another wave.
 Grid index i runs along the wall (width), j up it (height). A coarse cage cannot hold fine
-detail: before detailed edits such as several waves, call add_control_points in that
-direction (aim for at least 5 control points per wave cycle). It keeps the shape exactly and is
-undoable, but changes indices, so read the state again afterwards. To set exact counts, use
-rebuild_surface: mode='refine' adds points without changing the shape; mode='rebuild'
+detail: before detailed edits such as several waves, raise the control-point count in that
+direction with rebuild_surface mode='refine' (aim for at least 5 control points per wave cycle).
+It keeps the shape exactly and is undoable, but changes indices, so read the state again
+afterwards. rebuild_surface sets exact counts: mode='refine' adds points without changing the
+shape; mode='rebuild'
 reduces counts or creates a uniform cubic grid within the user's tolerance (report the
 sampled deviation). Read state again after any grid change before editing point indices.
 Use new_flat_surface to replace the design with a vertical planar wall (undoable).
@@ -98,9 +99,6 @@ TOOLS = [
     {"name": "get_surface_state", "description": "Current revision, local axes, world control points, bounds and analysis freshness.", "parameters": obj()},
     {"name": "edit_surface", "description": "Atomic batch on current cage. translate(vector); scale(factors); rotate(axis,angle_degrees) about centroid; twist(axis,angle_degrees) from low=0 to high=angle; bend(axis=width|height,amount_mm) adds parabolic depth bulge zero at ends; taper(axis,factor) scales transverse dimensions from low=1 to high=factor; pull(center_uv,radius_uv,vector) Gaussian displacement; smooth(strength=0..1,iterations=1..20) interior neighbor averaging; flatten(axis,strength=0..1) removes that coordinate about centroid (use depth for planar wall); wave(axis=width|height,amount_mm,cycles,phase_degrees,optional fade_height=0.01..1 for width waves: full at base, zero above that fraction of height) adds approximate depth wave, cycles limited by control points along that axis; set_points(points=[{i,j,position}]) sets WORLD positions. Optional keep_boundary preserves all outside rows/columns, including the base row and wall ends; not allowed with fade_height. All other vectors are LOCAL [width,depth,height]. Only use fields belonging to the chosen kind.",
      "parameters": obj({"expected_revision": {"type": "integer"}, "operations": {"type": "array", "items": OP, "minItems": 1, "maxItems": 20}}, ["expected_revision", "operations"])},
-    {"name": "add_control_points", "description": "Refine the control grid without changing the surface shape: inserts per_span new control-point rows in every existing span along width (i) or height (j). Undoable. Indices change; read state again afterwards.",
-     "parameters": obj({"expected_revision": {"type": "integer"}, "direction": {"type": "string", "enum": ["width", "height"]},
-                        "per_span": {"type": "integer", "minimum": 1, "maximum": 4}}, ["expected_revision", "direction", "per_span"])},
     {"name": "undo_edit", "description": "Undo the latest manual or AI change; inspect state first.", "parameters": obj({"expected_revision": {"type": "integer"}}, ["expected_revision"])},
     {"name": "analyze_wall", "description": "Start analysis of a frozen surface revision. fast checks geometry only; full also runs equilibrium and configured construction stages. Returns running; do not poll in this turn.", "parameters": obj({"mode": {"type": "string", "enum": ["fast", "full"]}}, ["mode"])},
     {"name": "get_analysis_summary", "description": "Read analysis freshness, separate check states, displacement, flagged interfaces and construction stages.", "parameters": obj()},
