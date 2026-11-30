@@ -59,11 +59,8 @@ default as **New flat wall…**.
 A window's centre fraction runs round the ring from the seam, and the opening may
 straddle the seam. Courses through the opening run from one jamb round the ring to
 the other; full rings close with one joint placed over a brick centre below, on the
-far side from the opening. **The concealed lintel is straight.** On a ring it is set
-sideways over its two bearings, but the curved course above it can only follow it over
-a short span: on the default shelter a 200 mm window passes L0 and L1, while wider
-openings (300 mm and up, doors included) leave the bricks over the lintel overhanging.
-A curved lintel is not modelled yet.
+far side from the opening. The concealed lintel follows the ring (see below), so
+windows and doors are limited by bearing and the checks, not by the lintel's shape.
 - **Rebuild grid…:** set 4–20 points per direction. **Refine** adds knots and preserves
   the surface exactly. **Rebuild** fits a uniform cubic grid, allowing fewer points;
   it reports sampled deviation and refuses to exceed the tolerance you entered.
@@ -107,9 +104,20 @@ with a 57 mm brick and 10 mm bed joint, a requested 500–1100 mm opening become
 existing generator's vertical course-layout scaling.
 
 The opening-aware generator splits valid placement intervals **before** creating
-bricks, fits each interval with a shared course-parity preference, and prefers full
-and half bricks. Optional custom-length pieces occur only at interval ends and
-respect the specified minimum length. Results include `custom_piece_schedule` with
+bricks. Every course with a course below is laid like the plain wall's running
+bond: a full brick centred over each head joint below, joints adjusted within
+[min_head, max_head] (measured as the real gap between the brick footprints, which
+is smaller than the arc length on the inside of a curve). The span over the opening
+is filled separately, so the bond on either side stays on its joints. Then:
+- **free wall ends:** whole and half bricks only (as the plain wall, including the
+  end-support rule); the course end may step back from the surface edge by up to
+  about a half brick where the course below stops short;
+- **jambs:** the course meets the opening edge exactly; a cut piece (at least the
+  minimum length) goes against the opening, sized so its corners stay off the
+  opening on a curve. Where the leftover is too small for a closer, the brick next
+  to it is cut too, with the joint between them placed clear of the joints below.
+Course 0 is packed from the wall end with whole bricks. With **allow_custom** off,
+no cut pieces are used at all. Results include `custom_piece_schedule` with
 course/index and cut lengths. Passing custom pieces appear teal. Concealed lintels
 are hidden; failed masonry checks retain the failure colors.
 
@@ -120,10 +128,9 @@ Press **A with the viewport focused**, or use **Generate + analyze (A)**, to gen
 and run full analysis. A failed generation keeps any previous wall visible and
 explicitly marks the run as failed.
 
-On curved courses, boundary pieces may be shortened further to keep their complete
-footprints inside their placement intervals. Custom pieces respect the minimum
-length; results expose these trims in `boundary_adjustments`. The trims can widen
-adjacent joints; this version does not redistribute the course after trimming.
+If a piece still crosses the opening boundary (rare now that closers are sized for
+the curve), it is shortened or nudged inside; results list these in
+`boundary_adjustments`.
 
 **First-version analysis limits:**
 - Opening layouts run an iterative **L0 QP repair → L1 equilibrium → L1-guided
@@ -144,7 +151,9 @@ adjacent joints; this version does not redistribute the course after trimming.
   limits. The configured construction-stage solver is retained (default: no-tension
   LP for wet mortar). Lintel self-weight, capacity, section design and deflection are
   **not checked**. A pass is conditional on the ideal support assumption.
-  Curved lintels currently use a straight chord proxy and must pass contact checks.
+  Lintels follow the course line: on a curved wall the plate is curved (short straight
+  segments), so the bricks above bear on it wherever they sit over it. Only its bearing
+  on both jambs is checked; its own overhang, balance, torsion and capacity are assumed.
   In CRA penalty mode, the ideal plate's top contact has zero closure, so inserting
   the plate does not double the mortar-contact closure along that load path.
 - Construction stages are checked at complete-course boundaries and assume the

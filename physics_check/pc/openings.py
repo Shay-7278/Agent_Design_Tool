@@ -2,7 +2,15 @@
 
 Rectangles use a center fraction on each course and an arc-length width.
 Lintels are ideal concealed supports with end bearing, never fixed upper bricks.
-Their capacity is assumed, not designed by this program.
+Their capacity is assumed, not designed by this program.  A lintel follows the
+course line (a curved plate on a curved wall, as short straight segments), so
+the bricks above bear on it wherever they sit over it.
+
+Bond: a course with a course below is laid like the plain wall (Wall.place_bond):
+a full brick centred over each head joint below inside the region, then each
+region end is filled.  At a free end of the wall only whole and half bricks are
+used (the leftover stays open at the wall end, as on the plain wall); at a jamb
+the fill is exact and a cut piece, if one is needed, sits against the opening.
 
 Closed (ring) walls: the fraction is measured from the course start (the
 surface seam).  A course through the opening is one region running from one
@@ -94,12 +102,12 @@ wall rather than at the opening; cut pieces are preferred at the opening.
             dist = [min(abs(j-t) for t in below) for j in joints]
             straight = sum(d < L/4 for d in dist)
             bond = sum(max(0., half-d) for d in dist)/len(dist) if dist else 0.
-            score = (straight, end_cut, custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
+            score = (end_cut, straight, custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
         else:
             pitch = L+p["head_joint"]
             phase = (p["offset_distance"] if k % 2 else 0) + L/2
             bond = sum(abs((s-phase+pitch/2) % pitch-pitch/2) for s, _ in pieces)/len(pieces)
-            score = (0, 0, custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
+            score = (end_cut, 0, custom, bond, abs(gap-p["head_joint"]), sum(abs(x-L/2) < 1e-5 for x in lens))
         if best is None or score < best[0]: best = (score, pieces, gap)
     if allow_custom and below:
         # Bond-following layouts: a full brick centred over each joint below
@@ -189,7 +197,12 @@ class OpeningWall(Wall):
         if b.k in self.ring_courses: return (self.L, self.L)   # a full ring has no region ends
         _, lo, hi = self.regions[b]
         ss = self.region_positions(b, s, u)
-        return min(ss)-lo+1e-5, hi-max(ss)+1e-5
+        path = self.paths[b.k]
+        # A free end of the wall is not an opening edge: whole and half bricks
+        # there may reach past the surface edge on a curve, as on the plain wall.
+        free_lo = not path.closed and lo <= 1e-6
+        free_hi = not path.closed and hi >= path.length-1e-6
+        return (self.L if free_lo else min(ss)-lo+1e-5), (self.L if free_hi else hi-max(ss)+1e-5)
 
     def hard_constraints_ok(self):
         return all(min(self.boundary_margins(b)) >= -1e-7 for b in self.bricks())
@@ -207,10 +220,12 @@ class OpeningWall(Wall):
                     metrics.append(sum(a for c, a, _ in sup if side(c))/self.W-p["min_contact"]*bearing)
             else:
                 metrics.append(sum(a for _, a, _ in sup)/self.W-p["min_contact"]*b.length)
-            ov = self.overhang(b, sup=sup)
-            metrics.extend([p["max_overhang"]-(ov or 0), p["max_overhang"]+(ov or 0)])
-            ends = self.balance_ends(b)
-            metrics.extend([(ends[key] if ends else 0)-p["min_balance"] for key in ("t+", "t-", "x+", "x-")])
+                # the lintel is an ideal member (capacity, torsion assumed): only
+                # its bearing on both jambs is checked, not its own overhang or balance
+                ov = self.overhang(b, sup=sup)
+                metrics.extend([p["max_overhang"]-(ov or 0), p["max_overhang"]+(ov or 0)])
+                ends = self.balance_ends(b)
+                metrics.extend([(ends[key] if ends else 0)-p["min_balance"] for key in ("t+", "t-", "x+", "x-")])
         for c in neighbors:
             metrics.append(rect_gap(self.footprint(b), self.footprint(c))-p["min_head"])
         return metrics
@@ -257,6 +272,7 @@ class OpeningWall(Wall):
         self.opening_setup = True
         self.regions, self.kinds, self.lintel_opening = {}, {}, {}
         self.ring_courses = set()   # closed courses without the opening (one region, no ends)
+        self._plates = {}           # lintel -> (pose key, plan segments)
         self.openings = [effective_opening(o, p, len(paths)) for o in validate_openings(openings)]
         super().__init__(paths, z_base, p, [1]*len(paths))
         self.opening_setup = False
@@ -315,8 +331,13 @@ class OpeningWall(Wall):
             feet = [self.footprint(Brick(k, -1, s, ln)) for s, ln in pieces]
             real = min([rect_gap(f, g) for f, g in zip(feet, feet[1:])] or [float("inf")])
             short = self.p["min_head"] - real
-            if best is None or short < best[0]:
-                best = (short, pieces, gap)
+            # no cut piece at a free wall end comes first (L0 repair can open a
+            # tight joint, nothing fixes a cut piece at the wall end)
+            cut = lambda x: min(abs(x-self.L), abs(x-self.L/2)) > 1e-5
+            end_cut = (ends[0] and cut(pieces[0][1])) + (ends[1] and cut(pieces[-1][1]))
+            key = (end_cut, max(short, 0.))
+            if best is None or key < best[0]:
+                best = (key, pieces, gap)
             if short <= 1e-6:
                 break
             # Rings lose several mm of joint on the inside face of every
@@ -326,6 +347,315 @@ class OpeningWall(Wall):
             p["head_joint"] = max(p["head_joint"], p["min_head"])
             p["max_head"] = max(p["max_head"], p["min_head"])
         return best[1], best[2]
+
+    def bond_region(self, a, b, k, o, below):
+        """Region [a, b] of course k laid like the plain wall's running bond
+        (Wall.place_bond): a full brick centred over each head joint of the
+        course below that falls inside the region (Wall._bond_middle sets the
+        joints, adding or removing a brick where the course grows or shrinks,
+        e.g. over the opening), then each end is filled by fill_end.
+        Returns (pieces [(s, length)], mean joint) or None (no joint below
+        inside the region, or an end that cannot be filled)."""
+        path, p, L = self.paths[k], self.p, self.L
+        free = (False, False) if path.closed else (a <= 1e-6, b >= path.length-1e-6)
+        if path.closed:
+            below = [self.unwrap(k, t, (a+b)/2)+d for t in below for d in (-path.length, 0., path.length)]
+        ts = sorted(t for t in below if a-1e-6 <= t-L/2 and t+L/2 <= b+1e-6)
+        if not ts: return None
+        # Runs of joints below, split where they stop for more than two bricks
+        # (over the opening, for the course above it): each run is bonded on
+        # its own and the span between runs is filled by fill_span, so the
+        # bond bricks are not dragged off their joints to fit whole bricks.
+        runs, run = [], [ts[0]]
+        for t in ts[1:]:
+            if t-run[-1] > 2*(L+p["max_head"]):
+                runs.append(run)
+                run = []
+            run.append(t)
+        runs.append(run)
+        bonded = []
+        for run in runs:
+            # a hair over min_head: the joint fit converges to its bound within ~0.01 mm
+            ss, _ = self._bond_middle(k, run, p["min_head"]+.1, p["max_head"], p["head_joint"], allow_remove=False)
+            # the joint fit may push an end brick past the region
+            ss = [[t, L] for t in ss if a-1e-6 <= t-L/2 and t+L/2 <= b+1e-6]
+            if ss: bonded.append(ss)
+        if not bonded: return None
+        fills = []
+        for left, right in zip(bonded, bonded[1:]):
+            span = self.fill_span(k, tuple(left[-1]), tuple(right[0]), below, o["allow_custom"])
+            if span is None: return None
+            fills += span
+        middle = [m for ss in bonded for m in ss]
+        for end, (bound, sign) in enumerate(((a, -1), (b, 1))):
+            outer = bonded[0][0] if sign < 0 else bonded[-1][-1]
+            fill = self.fill_end(k, (outer[0], outer[1]), bound, sign, free[end], o, below)
+            if fill is None: return None
+            pieces, trim = fill
+            if trim is not None:
+                # the outermost bond brick is cut to make room for the closer
+                # (its inner end stays where it was)
+                if len(middle) == 1 and outer[1] < L-1e-5: return None    # cut from both sides
+                outer[0] += sign*(trim-outer[1])/2
+                outer[1] = trim
+            fills += pieces
+        pieces = sorted([(t, ln) for t, ln in middle]+fills)
+        joints = [t2-l2/2-(t1+l1/2) for (t1, l1), (t2, l2) in zip(pieces, pieces[1:])]
+        return pieces, (sum(joints)/len(joints) if joints else p["head_joint"])
+
+    def free_start_region(self, a, b, k, o):
+        """Region [a, b] of course k with nothing below (course 0) and a free
+        wall end: packed from that end, whole bricks first, whole and half
+        bricks only at the wall ends; a jamb at the other end is met exactly
+        (cut piece against the opening).  None if neither end is free."""
+        path = self.paths[k]
+        if path.closed: return None
+        free = (a <= 1e-6, b >= path.length-1e-6)
+        if not any(free): return None
+        start, bound, sign = (a, b, 1) if free[0] else (b, a, -1)
+        fill = self.fill_end(k, None, bound, sign, free[0] and free[1], o, [], edge=start)
+        if fill is None or not fill[0]: return None
+        pieces = sorted(fill[0])
+        joints = [t2-l2/2-(t1+l1/2) for (t1, l1), (t2, l2) in zip(pieces, pieces[1:])]
+        return pieces, (sum(joints)/len(joints) if joints else self.p["head_joint"])
+
+    def _pack(self, k, prev, edge, sign, lens, joint):
+        """Lay pieces outward from edge (sign -1 = towards s = 0), each joint
+        sized so the real gap between the footprints is `joint` (on a curve
+        the arc joint is wider on the inside face).  prev = (s, length) of
+        the piece already at edge, or None (the first piece starts flush at
+        edge).  Returns ([(s, length)], outer end)."""
+        out, cur = [], edge
+        for ln in lens:
+            if prev is None:
+                s = cur+sign*ln/2
+            else:
+                j = joint
+                for _ in range(4):
+                    s = cur+sign*(j+ln/2)
+                    real = rect_gap(self.footprint(Brick(k, -1, prev[0], prev[1])), self.footprint(Brick(k, -1, s, ln)))
+                    if abs(real-joint) < .02: break
+                    j += joint-real
+            out.append((s, ln))
+            prev, cur = (s, ln), s+sign*ln/2
+        return out, cur
+
+    def fill_span(self, k, left, right, below, allow_cut=True):
+        """Pieces between two bonded runs (left, right = (s, length) of the
+        facing bricks), e.g. over the opening on the course above it: whole
+        bricks, with a whole or half brick in the middle when joints in
+        [min_head, max_head] allow it, else one cut piece (>= 50 mm) in the
+        middle of the span (allow_cut).  Joints are sized by their real gap.
+        None if nothing fits."""
+        p, L = self.p, self.L
+        lo_h, hi_h, hj = p["min_head"]+.05, p["max_head"], p["head_joint"]
+        edge, bound = left[0]+left[1]/2, right[0]-right[1]/2
+        gap = bound-edge
+        if gap < 2*lo_h: return None
+        cands = []
+        for n in range(int(gap/L)+1, -1, -1):
+            for mid in (("cut",) if allow_cut else ())+(L, L/2, None):
+                # n whole bricks with a middle piece (cut to fit, whole, half,
+                # or none); the real-gap joints on a curve take more arc
+                # length than head_joint, so pack, measure the mismatch at the
+                # far run and correct the cut piece or the joints
+                lens = [L]*n
+                if mid == "cut":
+                    lens.insert(n//2, max(50., min(L, gap-n*L-(n+2)*hj)))
+                elif mid is not None:
+                    lens.insert(n//2, mid)
+                if not lens: continue
+                g = hj
+                for _ in range(8):
+                    pcs, cur = self._pack(k, left, edge, 1, lens, g)
+                    last = pcs[-1]
+                    miss = rect_gap(self.footprint(Brick(k, -1, last[0], last[1])), self.footprint(Brick(k, -1, right[0], right[1])))-g
+                    if abs(miss) < .05: break
+                    if mid == "cut":
+                        lens[n//2] += miss
+                        if not 0 < lens[n//2] < 2*L: break
+                    else:
+                        g += miss/(len(lens)+1)
+                        if not -L < g < 2*L: break
+                if abs(miss) >= .05 or not lo_h-.1 <= g <= hi_h+.1: continue
+                if any(ln < 50-1e-6 or ln > L+1e-6 for ln in lens): continue
+                seq = [left]+pcs+[right]
+                js = [(t1+l1/2+t2-l2/2)/2 for (t1, l1), (t2, l2) in zip(seq, seq[1:])]
+                cut = sum(min(abs(ln-L), abs(ln-L/2)) > 1e-5 for ln in lens)
+                cands.append(((self._straight(js, below), cut, abs(g-hj)), pcs))
+        return min(cands, key=lambda c: c[0])[1] if cands else None
+
+    def _fit_closer(self, k, inner, sign, c, bound):
+        """(s, length) of a closer whose inner end is at arc position inner,
+        shortened until no corner of its footprint passes the jamb at bound
+        (on a curved course the end face is not along the course normal)."""
+        path = self.paths[k]
+        for _ in range(4):
+            t = inner+sign*c/2
+            pos = [self.unwrap(k, path.nearest(q)[0], t) for q in self.footprint(Brick(k, -1, t, c))]
+            over = max((x-bound)*sign for x in pos)
+            if over <= 1e-6: break
+            c -= over+.01
+        return inner+sign*c/2, c
+
+    def _closer_ok(self, closer, o):
+        return o["min_piece_mm"]-1e-6 <= closer[1] <= self.L+1e-6
+
+    def _straight(self, joints, below):
+        """Joints within a quarter brick of a joint below (stacked joints)."""
+        return sum(1 for j in joints if any(abs(j-t) < self.L/4 for t in below))
+
+    def fill_end(self, k, prev, bound, sign, free, o, below, edge=None):
+        """Pieces from the outermost bond brick prev = (s, length) to the
+        region bound, packed outward (sign -1 = towards s = 0).  edge: start
+        flush there instead (prev None, course 0).  Every joint is sized by its
+        real gap (_pack).
+
+        free (a free end of the wall): whole and half bricks only, as the
+        plain wall's end fill: full bricks while one fits, then a half bat;
+        joints at head_joint, or tighter down to min_head if that fits more;
+        the leftover stays open at the wall end.  With end_support each piece
+        must bear on the course below by itself, else the fill is cut back
+        (full -> half, or left out).
+
+        jamb: filled exactly, so the course meets the opening edge, with
+        whole bricks and a closer against the opening: a whole or half brick
+        if joints in [min_head, max_head] allow it, else a cut piece (>=
+        min_piece_mm).  If even the shortest closer does not fit, the
+        outermost bond brick is cut and a half brick goes against the
+        opening (trim).  Of the layouts that fit, the one with the fewest
+        stacked joints over the course below wins, then the fewest cut
+        pieces, then joints closest to head_joint.
+
+        Returns (pieces [(s, length)], trim length of prev or None), or None."""
+        p, L = self.p, self.L
+        lo_h, hi_h, hj = p["min_head"]+.05, p["max_head"], p["head_joint"]
+        if edge is None:
+            edge = prev[0]+sign*prev[1]/2
+        gap = (bound-edge)*sign
+        if gap <= (1e-6 if free else p["min_head"]): return [], None   # (near) flush with the jamb
+        tol = p["end_overrun"]+1e-6
+
+        def fits(cur):
+            return (bound-cur)*sign >= -tol
+
+        def joints(pcs):
+            seq = ([prev] if prev else [])+list(pcs)
+            seq = sorted(seq)
+            return [(t1+l1/2+t2-l2/2)/2 for (t1, l1), (t2, l2) in zip(seq, seq[1:])]
+
+        if free:
+            best = None
+            for g in (hj, (hj+lo_h)/2, lo_h):
+                lens = []
+                for ln in (L, L/2):
+                    while fits(self._pack(k, prev, edge, sign, lens+[ln], g)[1]):
+                        lens.append(ln)
+                        if ln == L/2: break
+                key = (-sum(lens), -g)
+                if best is None or key < best[0]: best = (key, lens, g)
+            lens, g = best[1], best[2]
+            cands = [lens]
+            if p["end_support"] and k > 0:
+                for n in range(len(lens), -1, -1):
+                    if n < len(lens): cands.append(lens[:n])
+                    if n and lens[n-1] == L: cands.append(lens[:n-1]+[L/2])
+            for c in cands:
+                pcs = self._pack(k, prev, edge, sign, c, g)[0]
+                if not p["end_support"] or k == 0 or all(self._bears(k, t, ln, sign) for t, ln in pcs):
+                    return pcs, None
+            return [], None
+
+        cands = []
+        for n in range(int(gap/(L+lo_h))+1, -1, -1):
+            for extra in ([], [L/2]):
+                lens = [L]*n+extra
+                pcs, cur = self._pack(k, prev, edge, sign, lens, hj)
+                if lens and not fits(cur): continue
+                # closer from cur to the bound
+                if prev is None and not lens:
+                    closer = self._fit_closer(k, edge, sign, gap, bound)
+                    c = closer[1]
+                else:
+                    last = pcs[-1] if pcs else prev
+                    j, c = hj, None
+                    for _ in range(4):
+                        c = (bound-cur)*sign-j
+                        if c <= 0: break
+                        t = cur+sign*(j+c/2)
+                        real = rect_gap(self.footprint(Brick(k, -1, last[0], last[1])), self.footprint(Brick(k, -1, t, c)))
+                        if abs(real-hj) < .02: break
+                        j += hj-real
+                    if c is None or c <= 0: continue
+                    closer = self._fit_closer(k, cur+sign*j, sign, c, bound)
+                    c = closer[1]
+                if o["min_piece_mm"]-1e-9 <= c <= L+1e-9:
+                    std = min(abs(c-L), abs(c-L/2)) < 1e-5
+                    if std or o["allow_custom"]:
+                        cands.append((pcs+[closer], 0 if std else 1, 0.))
+                # a whole or half closer by evening out the joints
+                nj = len(lens)+(0 if prev is None and not lens else 1)
+                for cs in (L, L/2):
+                    if not nj: continue
+                    d = (c-cs)/nj
+                    if lo_h-hj-1e-9 <= d <= hi_h-hj+1e-9 and abs(c-cs) > 1e-5:
+                        q, end = self._pack(k, prev, edge, sign, lens+[cs], hj+d)
+                        if abs((bound-end)*sign) <= 1.:
+                            # keep it only if its corners stay off the opening
+                            t, cc = self._fit_closer(k, end-sign*cs, sign, cs, bound)
+                            if abs(cc-cs) < 1e-5:
+                                cands.append((q, 0, abs(d)))
+        if cands:
+            best = min(cands, key=lambda cd: (self._straight(joints(cd[0]), below), cd[1], sum(ln < L-1e-5 for _, ln in cd[0]), cd[2]))
+            return best[0], None
+        if prev is None or not o["allow_custom"]: return None
+        # gap shorter than a joint plus the shortest closer: the outermost bond
+        # brick is shortened (its inner end stays) and a closer goes against
+        # the opening.  The joint between them is placed clear of the joints
+        # below if it can be (a half brick puts it right over one: the bond
+        # brick is centred on a joint below); whole or half pieces are
+        # preferred, else two cut pieces at the jamb.
+        inner = prev[0]-sign*prev[1]/2
+        options = [L/2]+[o["min_piece_mm"]+2.5*i for i in range(int((prev[1]-o["min_piece_mm"])/2.5)+1)]
+        best = None
+        for trim in options:
+            if trim > prev[1]+1e-9: continue
+            new_prev = (inner+sign*trim/2, trim)
+            new_edge = inner+sign*trim
+            j, c = hj, None
+            for _ in range(4):
+                c = (bound-new_edge)*sign-j
+                if c < o["min_piece_mm"]-1e-9: break
+                t = new_edge+sign*(j+c/2)
+                real = rect_gap(self.footprint(Brick(k, -1, new_prev[0], trim)), self.footprint(Brick(k, -1, t, c)))
+                if abs(real-hj) < .02: break
+                j += hj-real
+            if c is None or c < o["min_piece_mm"]-1e-9 or c > L+1e-9: continue
+            closer = self._fit_closer(k, new_edge+sign*j, sign, c, bound)
+            if not self._closer_ok(closer, o): continue
+            joint = new_edge+sign*j/2
+            near = min([abs(joint-t) for t in below] or [L])
+            cut = (abs(trim-L/2) > 1e-5)+(min(abs(closer[1]-L), abs(closer[1]-L/2)) > 1e-5)
+            key = (near < L/4, cut, -near)
+            if best is None or key < best[0]: best = (key, closer, trim)
+        if best is None: return None
+        return [best[1]], best[2]
+
+    def _bears(self, k, s, ln, sign):
+        """An end piece at s rests on course k - 1 by itself (as the plain
+        wall's end_support rule: contact, balance, end_max_cantilever)."""
+        p = self.p
+        b = Brick(k, -1, s, ln)
+        self.kinds[b] = "full"
+        try:
+            sup = self.supports(b)
+            if sum(a for _c, a, _cen in sup) < p["min_contact"]*ln*self.W: return False
+            ends = self.balance_ends(b)
+            if ends is None or min(ends.values()) < p["min_balance"]-1e-6: return False
+            cap = p["end_max_cantilever"]
+            return cap <= 0 or ln/2-ends["t+" if sign > 0 else "t-"] <= cap+1e-6
+        finally:
+            del self.kinds[b]
 
     def nudge_inside(self, b, lo, hi, centre):
         """Last resort of the boundary fit, for a piece that cannot be cut
@@ -339,13 +669,11 @@ class OpeningWall(Wall):
             b.s = b.s0 = b.st = s % path.length if path.closed else s
         s = centre
         for _ in range(4):
-            ss = self.region_positions(b)
-            over, under = lo-min(ss), max(ss)-hi
-            if over <= 1e-5 and under <= 1e-5: break
-            s += over+.01 if over > under else -(under+.01)
+            m_lo, m_hi = self.boundary_margins(b)
+            if m_lo >= 0 and m_hi >= 0: break
+            s += -m_lo+.01 if m_lo < m_hi else m_hi-.01
             place(s)
-        ss = self.region_positions(b)
-        ok = (min(ss) >= lo-1e-5 and max(ss) <= hi+1e-5 and abs(s-centre) <= self.p["max_head"]
+        ok = (min(self.boundary_margins(b)) >= 0 and abs(s-centre) <= self.p["max_head"]
               and all(g >= self.p["min_head"]-1e-6 for _, g in self.head_gaps(b)))
         if not ok: place(centre)
         return ok
@@ -399,7 +727,10 @@ class OpeningWall(Wall):
             self.courses[k] = []
             gaps = []
             for region, (a, b) in enumerate(available):
-                pieces, gap = self.fit_region(a, b, k, o, below)
+                if k in self.ring_courses: bonded = None
+                elif below: bonded = self.bond_region(a, b, k, o, below)
+                else: bonded = self.free_start_region(a, b, k, o)
+                pieces, gap = bonded or self.fit_region(a, b, k, o, below)
                 gaps.append(gap)
                 for s, length in pieces:
                     if path.closed: s %= path.length
@@ -414,14 +745,6 @@ class OpeningWall(Wall):
                 self.regions[brick] = (-1, a, b)
                 self.kinds[brick] = "lintel"
                 self.lintel_opening[brick] = (lo, hi, o["bearing_mm"])
-                if path.closed:
-                    # A straight lintel centred on a ring has its ends outside
-                    # the curve (by about the chord's sagitta).  It never
-                    # moves in repair, so set it sideways over its bearings now.
-                    for _ in range(3):
-                        ov = self.overhang(brick)
-                        if ov is None or abs(ov) < .1: break
-                        brick.u = brick.u0 = brick.ut = brick.u-ov
                 brick.notes.append("Hidden, massless ideal lintel; capacity and deflection assumed; installed before head-course masonry.")
             self.counts[k] = len(self.courses[k])
             self.steps[k] = self.L + sum(gaps)/len(gaps)
@@ -439,8 +762,7 @@ class OpeningWall(Wall):
                 if anchor is not None:
                     s = anchor[0]-anchor[1]*length/2
                     b.s = b.s0 = b.st = s % path.length if path.closed else s
-                ss = self.region_positions(b)
-                return min(ss) >= lo-1e-5 and max(ss) <= hi+1e-5
+                return min(self.boundary_margins(b)) >= 0
             original = b.length
             if fits(original): continue
             if o["allow_custom"]:
@@ -450,7 +772,8 @@ class OpeningWall(Wall):
                     # boundary (inside face of a tight curve): keep the
                     # piece's inner end and shorten it from the boundary.
                     b.length = original
-                    side = 1 if min(self.region_positions(b)) < lo-1e-5 else -1
+                    m = self.boundary_margins(b)
+                    side = 1 if m[0] < m[1] else -1
                     anchor = (centre+side*original/2, side)
                 if lower > upper or not fits(lower):
                     anchor = None
@@ -482,26 +805,74 @@ class OpeningWall(Wall):
     def analysis_volume(self, b):
         return 0. if self.kinds[b] == "lintel" else self.W*b.length*self.pitch
 
+    def plate_polys(self, b):
+        """Plan of lintel b as convex pieces: a plate W wide that follows the
+        course line from one bearing end to the other (curved on a curved
+        wall), cut into short straight segments.  The lintel never moves."""
+        key = (b.s, b.u, b.length)
+        cached = self._plates.get(b)
+        if cached and cached[0] == key: return cached[1]
+        path = self.paths[b.k]
+        _, a, z = self.regions[b]
+        n = max(1, int(math.ceil((z-a)/40.)))
+        ss = [a+(z-a)*i/n for i in range(n+1)]
+        side = []
+        for t in ss:
+            px, py = path.point(t)
+            tx, ty = path.tangent(t, 10.)
+            nx, ny = ty, -tx
+            side.append(((px+nx*(b.u+self.W/2), py+ny*(b.u+self.W/2)), (px+nx*(b.u-self.W/2), py+ny*(b.u-self.W/2))))
+        polys = [[side[i][0], side[i+1][0], side[i+1][1], side[i][1]] for i in range(n)]
+        self._plates[b] = (key, polys)
+        return polys
+
     def support_candidates(self, b):
         if b.k == 0: return []
         lintels = [c for c in self.courses[b.k] if self.kinds[c] == "lintel"]
         if self.kinds[b] != "lintel" and lintels:
             # Use the concealed plate when the brick overlaps it. Other head
             # bricks retain their direct jamb contacts; no plate is grounded.
-            if any(overlap(self.footprint(b), self.footprint(c))[0] > 1e-6 for c in lintels):
+            fp = self.footprint(b)
+            if any(overlap(fp, q)[0] > 1e-6 for c in lintels for q in self.plate_polys(c)):
                 return lintels + self.courses[b.k-1]
         return [c for c in self.courses[b.k-1] if self.kinds[c] != "lintel"]
 
+    def overhang(self, b, s=None, u=None, sup=None):
+        """As Wall.overhang, but a lintel counts by the centre of its contact
+        with b, not its own centre: the plate is long and may be curved."""
+        sup = self.supports(b, s, u) if sup is None else sup
+        tot = sum(a for _c, a, _cen in sup)
+        if tot <= 0:
+            return None
+        refs = [((cen if self.kinds[c] == "lintel" else self.pose(c)[:2]), a) for c, a, cen in sup]
+        sx = sum(r[0]*a for r, a in refs)/tot
+        sy = sum(r[1]*a for r, a in refs)/tot
+        cx, cy, _tx, _ty, xx, xy = self.pose(b, s, u)
+        return (cx-sx)*xx+(cy-sy)*xy
+
     def contact_polygons(self, b, c, s=None, u=None):
+        if self.kinds[c] == "lintel":
+            fp = self.footprint(b, s, u)
+            return [q for seg in self.plate_polys(c) for q in [overlap_poly(fp, seg)] if q]
+        if self.kinds[b] == "lintel":
+            fc = self.footprint(c)
+            return [q for seg in self.plate_polys(b) for q in [overlap_poly(seg, fc)] if q]
         poly = overlap_poly(self.footprint(b, s, u), self.footprint(c))
         if not poly: return []
         plates = [v for v in self.courses[b.k] if self.kinds[v] == "lintel"]
-        if self.kinds[b] == "lintel" or self.kinds[c] == "lintel" or not plates:
+        if not plates:
             return [poly]
-        # Subtract the plate footprint from direct masonry contacts. This
-        # avoids counting the same bearing area through two parallel paths.
-        clip = self.footprint(plates[0])
-        if poly_signed_area(clip) < 0: clip = clip[::-1]
+        # Subtract the plate from direct masonry contacts. This avoids
+        # counting the same bearing area through two parallel paths.
+        pieces = [poly]
+        for clip in self.plate_polys(plates[0]):
+            if poly_signed_area(clip) < 0: clip = clip[::-1]
+            pieces = [q for piece in pieces for q in self._outside(piece, clip)]
+        return pieces
+
+    @staticmethod
+    def _outside(poly, clip):
+        """Convex pieces of poly outside the convex polygon clip (ccw)."""
         def halfplane(points, a, z, keep_inside):
             out = []
             def side(p): return (z[0]-a[0])*(p[1]-a[1])-(z[1]-a[1])*(p[0]-a[0])
@@ -522,6 +893,7 @@ class OpeningWall(Wall):
             piece = halfplane(remaining, a, z, False)
             if len(piece) >= 3 and abs(poly_signed_area(piece)) > 1e-6: pieces.append(piece)
             remaining = halfplane(remaining, a, z, True)
+            if len(remaining) < 3: break
         return pieces
 
     def supports(self, b, s=None, u=None):
@@ -555,6 +927,8 @@ class OpeningWall(Wall):
         if self.kinds[b] != "lintel" and min(self.boundary_margins(b, s, u)) < -1e-7: fails.add("opening_boundary")
         if self.kinds[b] == "lintel":
             # Require actual contact on both jambs; do not ground/fix this block.
+            # Its own overhang/balance do not apply (ideal member, see constraint_metrics).
+            fails -= {"overhang", "balance"}
             left, right, bearing = self.lintel_opening[b]
             mid = (left+right)/2
             contacts = self.supports(b, s, u)
@@ -579,7 +953,7 @@ def run_opening_check(job, use_cra=True):
     result = {"units": "mm", "brickL": p["brickL"], "brickW": p["brickW"], "brickH": p["brickH"],
               "mortar_t": p["mortar_t"], "params": p, "bricks": [], "interfaces": [], "frames": [],
               "dropped": [], "stages": None, "use_cra": bool(use_cra), "solver": p["solver"],
-              "opening_assumptions": "Opening-aware L0 trust-region QP and L1-guided repair preserve exclusion boundaries and the selected CRA/RBE solver, friction and tensile limits. Region piece counts are retained during repair; automatic dropping/rebonding across openings is disabled. Concealed lintels are hidden, massless ideal rigid supports with explicit jamb contacts, never grounded. Capacity, self-weight, deflection and metal section design are assumed, not checked. Curved lintels use a straight chord proxy. Construction stages use the configured stage solver; installation within a course is not checked.",
+              "opening_assumptions": "Opening-aware L0 trust-region QP and L1-guided repair preserve exclusion boundaries and the selected CRA/RBE solver, friction and tensile limits. Region piece counts are retained during repair; automatic dropping/rebonding across openings is disabled. Concealed lintels are hidden, massless ideal rigid supports with explicit jamb contacts, never grounded. Capacity, self-weight, deflection and metal section design are assumed, not checked. Lintels follow the course line (curved on a curved wall); only their bearing on both jambs is checked, not their own overhang or balance. Whole and half bricks at the free wall ends; cut pieces only at the jambs. Construction stages use the configured stage solver; installation within a course is not checked.",
               "log": [], "cra_time": 0., "ok": False, "l0_pass": False, "l1_pass": False, "l1_state": "skipped", "fatal": None}
     try:
         # Same course lines as the plain wall: fit_sections clamps how far each

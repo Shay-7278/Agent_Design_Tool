@@ -25,8 +25,8 @@ Use new_shelter_surface for a closed, cone-shaped shelter round the vertical axi
 has closed_ring true: control-point columns i=0 and i=last are one seam and always move together;
 courses are closed rings, and center_fraction runs round the ring from the seam at +X. Head joints
 are open (no mortar), so each ring cannot arch on itself: keep the inward lean gentle, about 20 mm
-per course or less. A straight concealed lintel cannot follow a tight ring: keep shelter openings
-narrow and say that a curved lintel is not modelled.
+per course or less. Concealed lintels follow the course line (curved on a curved or ring wall).
+Cut pieces appear only at the jambs; free wall ends use whole and half bricks.
 Smooth and wave operate
 on the cage: the evaluated surface moves less than the cage (often 60-80% on a fine grid,
 far less on a coarse one), so say so instead of reporting cage offsets as the result. For
