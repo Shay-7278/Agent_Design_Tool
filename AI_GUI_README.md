@@ -42,7 +42,28 @@ default as **New flat wall…**.
   keep their usual text undo, so editing a prompt does not undo geometry.
 - One mouse drag is one undo step, even if you pause during the drag. Undo includes
   full geometry, knots, weights, grid dimensions and scale-slider state.
+- **Open surface…:** load the first single-face Brep from any Rhino `.3dm` (and its
+  saved window, if any). It replaces the design and is undoable; **Save surface as…**
+  then defaults to that file's name.
 - **New flat wall…:** set width, height and U/V point counts; replacement is undoable.
+- **New shelter…:** a closed, cone-shaped wall round the vertical axis (base radius,
+  top radius, height at the wall centreline; default 1200 / 900 / 1500 mm). Every course
+  is a closed ring. The seam is at +X: the first and last control-point columns are the
+  same points and always move together (drags, soft drags, AI edits, rebuilds).
+  Head joints are open, so a ring cannot arch on itself: keep the inward lean gentle,
+  about 20 mm per course or less. A 1200 → 900 mm cone (14 mm/course) passes L1 as a
+  dry stack; 1200 → 400 mm (36 mm/course) does not.
+
+### Windows and doors in a shelter
+
+A window's centre fraction runs round the ring from the seam, and the opening may
+straddle the seam. Courses through the opening run from one jamb round the ring to
+the other; full rings close with one joint placed over a brick centre below, on the
+far side from the opening. **The concealed lintel is straight.** On a ring it is set
+sideways over its two bearings, but the curved course above it can only follow it over
+a short span: on the default shelter a 200 mm window passes L0 and L1, while wider
+openings (300 mm and up, doors included) leave the bricks over the lintel overhanging.
+A curved lintel is not modelled yet.
 - **Rebuild grid…:** set 4–20 points per direction. **Refine** adds knots and preserves
   the surface exactly. **Rebuild** fits a uniform cubic grid, allowing fewer points;
   it reports sampled deviation and refuses to exceed the tolerance you entered.

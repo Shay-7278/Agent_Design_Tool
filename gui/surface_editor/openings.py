@@ -27,6 +27,11 @@ def section(model, height, samples=121):
     return xy, distances
 
 
+def is_ring(xy, distances):
+    """A closed section (shelter): its ends meet."""
+    return bool(np.linalg.norm(xy[0]-xy[-1]) <= 1e-6*max(1., distances[-1]))
+
+
 def geometry(model, opening, params):
     p = resolve_params(params)
     bb = model._srf.GetBoundingBox()
@@ -39,9 +44,12 @@ def geometry(model, opening, params):
         lo = o["center_fraction"]*distances[-1]-o["width_mm"]/2
         hi = lo+o["width_mm"]
         clearance = o["bearing_mm"]+p["min_head"] if o["lintel"] else o["min_piece_mm"]
-        if lo < clearance or hi+clearance > distances[-1]:
+        ring = is_ring(xy, distances)
+        if (distances[-1]-o["width_mm"] < 2*clearance) if ring else (lo < clearance or hi+clearance > distances[-1]):
             raise ValueError("Opening leaves insufficient jamb or lintel bearing width")
         ss = np.linspace(lo, hi, 25)
+        if ring:
+            ss = np.mod(ss, distances[-1])   # an opening may straddle the seam
         rows.append(np.c_[np.interp(ss, distances, xy[:, 0]), np.interp(ss, distances, xy[:, 1]), np.full(25, height)])
     rows = np.asarray(rows)
     corners = np.array([rows[0, 0], rows[0, -1], rows[-1, -1], rows[-1, 0]])
@@ -63,6 +71,9 @@ def resized(model, opening, corner, point, params):
     i = int(np.argmin(np.linalg.norm(near-np.array(point[:2]), axis=1)))
     s = distances[i]+t[i]*(distances[i+1]-distances[i])
     center = opening["center_fraction"]*distances[-1]
+    ring = is_ring(xy, distances)
+    if ring:   # the handle position within half a ring of the opening centre
+        s = center+(s-center+distances[-1]/2) % distances[-1]-distances[-1]/2
     left, right = center-opening["width_mm"]/2, center+opening["width_mm"]/2
     if corner in (0, 3): left = min(s, right-50)
     else: right = max(s, left+50)
@@ -70,5 +81,6 @@ def resized(model, opening, corner, point, params):
     h = (z-bb.Min.Z)*scale
     if corner in (0, 1): bottom = min(h, top-50)
     else: top = max(h, bottom+50)
-    return {**opening, "center_fraction": (left+right)/2/distances[-1], "width_mm": right-left,
+    fraction = (left+right)/2/distances[-1]
+    return {**opening, "center_fraction": fraction % 1. if ring else fraction, "width_mm": right-left,
             "sill_mm": max(0, bottom), "height_mm": top-max(0, bottom)}

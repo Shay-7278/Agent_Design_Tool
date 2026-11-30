@@ -4,7 +4,7 @@ import json
 SYSTEM = """You are a conversational surface-design assistant inside a NURBS wall editor.
 Use tools for requested edits, not Python code or imagined changes. You can compose general
 deformations and explicit control-point positions; wave is only one available operation.
-Read the latest surface state before editing. Use its revision in edit_surface, add_control_points, rebuild_surface, new_flat_surface,
+Read the latest surface state before editing. Use its revision in edit_surface, add_control_points, rebuild_surface, new_flat_surface, new_shelter_surface,
 undo_edit and redo_edit.
 Manual changes may happen while you think: on revision conflict, inspect again and reassess.
 Coordinates are mm. Local vectors are [width, depth, height], fixed when the file was loaded.
@@ -21,6 +21,12 @@ rebuild_surface: mode='refine' adds points without changing the shape; mode='reb
 reduces counts or creates a uniform cubic grid within the user's tolerance (report the
 sampled deviation). Read state again after any grid change before editing point indices.
 Use new_flat_surface to replace the design with a vertical planar wall (undoable).
+Use new_shelter_surface for a closed, cone-shaped shelter round the vertical axis (undoable). Its state
+has closed_ring true: control-point columns i=0 and i=last are one seam and always move together;
+courses are closed rings, and center_fraction runs round the ring from the seam at +X. Head joints
+are open (no mortar), so each ring cannot arch on itself: keep the inward lean gentle, about 20 mm
+per course or less. A straight concealed lintel cannot follow a tight ring: keep shelter openings
+narrow and say that a curved lintel is not modelled.
 Smooth and wave operate
 on the cage: the evaluated surface moves less than the cage (often 60-80% on a fine grid,
 far less on a coarse one), so say so instead of reporting cage offsets as the result. For
@@ -86,6 +92,8 @@ TOOLS = [
      "parameters": obj({"expected_revision": {"type": "integer"}, "count_u": {"type": "integer", "minimum": 4, "maximum": 20}, "count_v": {"type": "integer", "minimum": 4, "maximum": 20}, "mode": {"type": "string", "enum": ["refine", "rebuild"]}, "tolerance_mm": {"type": "number", "minimum": 0, "maximum": 1000}}, ["expected_revision", "count_u", "count_v", "mode", "tolerance_mm"])},
     {"name": "new_flat_surface", "description": "Replace current design with an undoable vertical flat wall in world XZ, starting at origin. Existing wall overlay is hidden. Width and height in mm.",
      "parameters": obj({"expected_revision": {"type": "integer"}, "width_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "height_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "count_u": {"type": "integer", "minimum": 4, "maximum": 20}, "count_v": {"type": "integer", "minimum": 4, "maximum": 20}}, ["expected_revision", "width_mm", "height_mm", "count_u", "count_v"])},
+    {"name": "new_shelter_surface", "description": "Replace current design with an undoable closed shelter wall: a vertical cone round the world Z axis, base at z=0, radii at the wall centreline in mm. count_u (8..20) runs round the ring; the first and last columns are one seam. Existing wall overlay is hidden.",
+     "parameters": obj({"expected_revision": {"type": "integer"}, "base_radius_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "top_radius_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "height_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "count_u": {"type": "integer", "minimum": 8, "maximum": 20}, "count_v": {"type": "integer", "minimum": 4, "maximum": 20}}, ["expected_revision", "base_radius_mm", "top_radius_mm", "height_mm", "count_u", "count_v"])},
     {"name": "redo_edit", "description": "Redo the latest undone surface edit, including rebuilding.", "parameters": obj({"expected_revision": {"type": "integer"}}, ["expected_revision"])},
     {"name": "get_surface_state", "description": "Current revision, local axes, world control points, bounds and analysis freshness.", "parameters": obj()},
     {"name": "edit_surface", "description": "Atomic batch on current cage. translate(vector); scale(factors); rotate(axis,angle_degrees) about centroid; twist(axis,angle_degrees) from low=0 to high=angle; bend(axis=width|height,amount_mm) adds parabolic depth bulge zero at ends; taper(axis,factor) scales transverse dimensions from low=1 to high=factor; pull(center_uv,radius_uv,vector) Gaussian displacement; smooth(strength=0..1,iterations=1..20) interior neighbor averaging; flatten(axis,strength=0..1) removes that coordinate about centroid (use depth for planar wall); wave(axis=width|height,amount_mm,cycles,phase_degrees,optional fade_height=0.01..1 for width waves: full at base, zero above that fraction of height) adds approximate depth wave, cycles limited by control points along that axis; set_points(points=[{i,j,position}]) sets WORLD positions. Optional keep_boundary preserves all outside rows/columns, including the base row and wall ends; not allowed with fade_height. All other vectors are LOCAL [width,depth,height]. Only use fields belonging to the chosen kind.",

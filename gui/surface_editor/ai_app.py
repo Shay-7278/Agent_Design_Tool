@@ -18,6 +18,8 @@ from pyvistaqt import QtInteractor
 
 from .agent import portable_turn, run_agent
 from .editor import SurfaceEditor, default_file, startup_surface, _project_root
+from .model import NurbsModel
+from .topology import closed_u
 from .providers import ENV_KEYS, URLS, Provider, ProviderConfig
 from .session import DesignSession, run_analysis
 from .navigation import UprightNavigation
@@ -158,9 +160,11 @@ class MainWindow(QtWidgets.QMainWindow):
                               name="help", position="upper_left", font_size=10, color="#243b53")
         toolbar = self.addToolBar("Design")
         toolbar.setMovable(False)
-        for label, callback in (("Undo (Ctrl+Z)", self.editor.undo), ("Redo (Ctrl+Y)", self.editor.redo),
+        for label, callback in (("Open surface…", self.open_surface),
+                                ("Undo (Ctrl+Z)", self.editor.undo), ("Redo (Ctrl+Y)", self.editor.redo),
                                 ("Window…", self.opening_dialog),
                                 ("New flat wall…", self.new_flat_dialog),
+                                ("New shelter…", self.new_shelter_dialog),
                                 ("Add control points…", self.add_control_points),
                                 ("Rebuild grid…", self.rebuild_dialog),
                                 ("Reset surface", self.editor.reset),
@@ -301,15 +305,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plotter.camera.up = (0, 0, 1)
         self.plotter.reset_camera()
 
-    def surface_dialog(self, rebuild=False):
+    def surface_dialog(self, rebuild=False, shelter=False):
         dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle("Rebuild control grid" if rebuild else "New flat wall")
+        dialog.setWindowTitle("Rebuild control grid" if rebuild else "New shelter" if shelter else "New flat wall")
         form = QtWidgets.QFormLayout(dialog)
         u, v = QtWidgets.QSpinBox(), QtWidgets.QSpinBox()
-        for widget, count in ((u, self.editor.n), (v, self.editor.m)):
-            widget.setRange(4, 20)
+        for widget, count in ((u, 13 if shelter else self.editor.n), (v, 6 if shelter else self.editor.m)):
+            widget.setRange(8 if shelter and widget is u else 4, 20)
             widget.setValue(count)
-        form.addRow("U control points (width)", u)
+        form.addRow("U control points (round the ring)" if shelter else "U control points (width)", u)
         form.addRow("V control points (height)", v)
         if rebuild:
             mode = QtWidgets.QComboBox()
@@ -324,6 +328,15 @@ class MainWindow(QtWidgets.QMainWindow):
             mode.currentIndexChanged.connect(lambda: tolerance.setEnabled(mode.currentData() == "rebuild"))
             form.addRow("Method", mode)
             form.addRow("Allowed sampled deviation", tolerance)
+        elif shelter:
+            base, top, height = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
+            for widget, value in ((base, 1200), (top, 900), (height, 1500)):
+                widget.setRange(100, 100000)
+                widget.setValue(value)
+                widget.setSuffix(" mm")
+            form.addRow("Base radius", base)
+            form.addRow("Top radius", top)
+            form.addRow("Height", height)
         else:
             width, height = QtWidgets.QDoubleSpinBox(), QtWidgets.QDoubleSpinBox()
             for widget, value in ((width, 2500), (height, 1500)):
@@ -332,7 +345,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 widget.setSuffix(" mm")
             form.addRow("Width", width)
             form.addRow("Height", height)
-        note = QtWidgets.QLabel("This change is undoable. Refinement only increases counts; rebuilding may slightly change the shape." if rebuild else "Creates a vertical flat wall in XZ. This replaces the current surface and can be undone.")
+        note = QtWidgets.QLabel("This change is undoable. Refinement only increases counts; rebuilding may slightly change the shape." if rebuild else
+                                "Creates a closed cone-shaped wall round the vertical axis (radii at the wall centreline). With open head joints, "
+                                "keep the lean gentle: about 20 mm per course or less (base minus top radius, over the number of courses). "
+                                "The seam is at +X; a window's centre fraction is measured round the ring from there. "
+                                "This replaces the current surface and can be undone." if shelter else
+                                "Creates a vertical flat wall in XZ. This replaces the current surface and can be undone.")
         note.setWordWrap(True)
         form.addRow(note)
         error = QtWidgets.QLabel()
@@ -343,9 +361,11 @@ class MainWindow(QtWidgets.QMainWindow):
         buttons.rejected.connect(dialog.reject)
         def apply():
             args = {"expected_revision": self.session.revision, "count_u": u.value(), "count_v": v.value()}
-            name = "rebuild_surface" if rebuild else "new_flat_surface"
+            name = "rebuild_surface" if rebuild else "new_shelter_surface" if shelter else "new_flat_surface"
             if rebuild:
                 args.update(mode=mode.currentData(), tolerance_mm=tolerance.value())
+            elif shelter:
+                args.update(base_radius_mm=base.value(), top_radius_mm=top.value(), height_mm=height.value())
             else:
                 args.update(width_mm=width.value(), height_mm=height.value())
             try:
@@ -353,7 +373,7 @@ class MainWindow(QtWidgets.QMainWindow):
             except Exception as exc:
                 error.setText(str(exc))
                 return
-            self.append("Surface", f"Grid: {u.value()} × {v.value()}. " + (f"Maximum sampled deviation: {report['max_sampled_deviation_mm']:.4f} mm." if rebuild else "New flat wall created."))
+            self.append("Surface", f"Grid: {u.value()} × {v.value()}. " + (f"Maximum sampled deviation: {report['max_sampled_deviation_mm']:.4f} mm." if rebuild else "New shelter created." if shelter else "New flat wall created."))
             dialog.accept()
             if not rebuild:
                 self.reset_view()
@@ -366,6 +386,33 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def rebuild_dialog(self):
         self.surface_dialog(True)
+
+    def new_shelter_dialog(self):
+        self.surface_dialog(False, shelter=True)
+
+    def open_surface(self):
+        """Replace the design with the surface (and saved window) of a Rhino
+        .3dm file: its first single-face Brep.  Undoable."""
+        start = str(self.editor.model.path.parent if self.editor.model.path.parent.exists() else _project_root())
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open surface", start, "Rhino files (*.3dm)")
+        if path:
+            self.load_surface(path)
+
+    def load_surface(self, path):
+        try:
+            loaded = NurbsModel.load(path)
+            self.editor.replace_surface(loaded._srf, openings=loaded.openings)
+        except Exception as exc:
+            self.append("Open failed", str(exc))
+            return False
+        self.editor.model.path = Path(path)
+        if self.editor.wall_visible and self.editor.wall_actors:
+            self.editor.toggle_wall()
+        self.reset_view()
+        self.append("Surface", f"Opened {Path(path).name}: control grid {self.editor.n} × {self.editor.m}"
+                    + (", closed ring" if closed_u(self.editor.cps) else "")
+                    + (", with a saved window" if loaded.openings else "") + ". Undo returns to the previous design.")
+        return True
 
     def append(self, who, text):
         # Treat model/user output as plain text, never executable HTML.
@@ -472,7 +519,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif record["tool"] == "set_opening":
             self.report_opening(r)
         elif record["tool"] in ("edit_surface", "add_control_points", "undo_edit", "redo_edit",
-                                "rebuild_surface", "new_flat_surface", "remove_opening"):
+                                "rebuild_surface", "new_flat_surface", "new_shelter_surface", "remove_opening"):
             self.append("Tool · " + record["tool"], f"Completed. Surface revision {r['revision']}.")
         else:
             self.statusBar().showMessage("AI used " + record["tool"])

@@ -1,8 +1,15 @@
 """Opening-aware course placement and constrained L0/L1 repair.
 
-Rectangles use a center fraction on each open course and an arc-length width.
+Rectangles use a center fraction on each course and an arc-length width.
 Lintels are ideal concealed supports with end bearing, never fixed upper bricks.
 Their capacity is assumed, not designed by this program.
+
+Closed (ring) walls: the fraction is measured from the course start (the
+surface seam).  A course through the opening is one region running from one
+jamb round the ring to the other; a full ring is one region whose single
+closing joint sits over a brick centre of the course below, on the far side
+from the opening.  Arc positions of a region may run past the course length;
+bricks themselves keep s in [0, length) like the plain closed wall.
 """
 import math
 import time
@@ -165,10 +172,23 @@ class OpeningWall(Wall):
                     out.append((indices[c], indices[b], [[x*MM, y*MM, z*MM] for x, y in poly]))
         return out
 
-    def boundary_margins(self, b):
-        if self.kinds[b] == "lintel": return (0., 0.)
+    def unwrap(self, k, s, ref):
+        """Arc position s on course k as the value within half a ring of ref
+        (closed courses); s itself on an open course."""
+        path = self.paths[k]
+        if not path.closed: return s
+        return ref+((s-ref+path.length/2) % path.length)-path.length/2
+
+    def region_positions(self, b, s=None, u=None):
+        """Arc positions of b's footprint corners in its region's frame."""
         _, lo, hi = self.regions[b]
-        ss = [self.paths[b.k].nearest(q)[0] for q in self.footprint(b)]
+        return [self.unwrap(b.k, self.paths[b.k].nearest(q)[0], (lo+hi)/2) for q in self.footprint(b, s, u)]
+
+    def boundary_margins(self, b, s=None, u=None):
+        if self.kinds[b] == "lintel": return (0., 0.)
+        if b.k in self.ring_courses: return (self.L, self.L)   # a full ring has no region ends
+        _, lo, hi = self.regions[b]
+        ss = self.region_positions(b, s, u)
         return min(ss)-lo+1e-5, hi-max(ss)+1e-5
 
     def hard_constraints_ok(self):
@@ -182,7 +202,8 @@ class OpeningWall(Wall):
             sup = self.supports(b)
             if self.kinds[b] == "lintel":
                 left, right, bearing = self.lintel_opening[b]
-                for side in (lambda c: c.s < left, lambda c: c.s > right):
+                mid = (left+right)/2
+                for side in (lambda c: self.unwrap(c.k, c.s, mid) < left, lambda c: self.unwrap(c.k, c.s, mid) > right):
                     metrics.append(sum(a for c, a, _ in sup if side(c))/self.W-p["min_contact"]*bearing)
             else:
                 metrics.append(sum(a for _, a, _ in sup)/self.W-p["min_contact"]*b.length)
@@ -235,6 +256,7 @@ class OpeningWall(Wall):
     def __init__(self, paths, z_base, p, openings):
         self.opening_setup = True
         self.regions, self.kinds, self.lintel_opening = {}, {}, {}
+        self.ring_courses = set()   # closed courses without the opening (one region, no ends)
         self.openings = [effective_opening(o, p, len(paths)) for o in validate_openings(openings)]
         super().__init__(paths, z_base, p, [1]*len(paths))
         self.opening_setup = False
@@ -251,19 +273,32 @@ class OpeningWall(Wall):
         line (as Wall.place_bond).  The gap across the opening and the
         concealed lintel are not joints."""
         if k == 0: return []
-        row = sorted([c for c in self.courses[k-1] if self.kinds[c] != "lintel"], key=lambda c: c.s)
+        closed = self.paths[k-1].closed
+
+        def order(c):
+            _, lo, hi = self.regions[c]
+            return self.unwrap(k-1, c.s, (lo+hi)/2)
+        row = sorted([c for c in self.courses[k-1] if self.kinds[c] != "lintel"], key=order)
+        pairs = list(zip(row, row[1:]))
+        if closed and k-1 in self.ring_courses and len(row) > 2:
+            pairs.append((row[-1], row[0]))     # the ring's closing joint
         out = []
-        for c, d in zip(row, row[1:]):
+        for c, d in pairs:
             if self.regions[c][0] != self.regions[d][0]: continue
             cx, cy, ctx, cty = self.pose(c)[:4]
             dx, dy, dtx, dty = self.pose(d)[:4]
             mid = ((cx+ctx*c.length/2+dx-dtx*d.length/2)/2, (cy+cty*c.length/2+dy-dty*d.length/2)/2)
             s = self.paths[k].nearest(mid)[0]
-            if 1e-6 < s < self.paths[k].length-1e-6: out.append(s)
+            if self.paths[k].closed or 1e-6 < s < self.paths[k].length-1e-6: out.append(s)
         return sorted(out)
 
     def fit_region(self, a, b, k, o, below=None):
-        ends = (a <= 1e-6, b >= self.paths[k].length-1e-6)   # free wall ends
+        path = self.paths[k]
+        ends = (False, False) if path.closed else (a <= 1e-6, b >= path.length-1e-6)   # free wall ends
+        if path.closed and below:
+            # joints below in this region's frame, plus one ring either side
+            # so distances near the region ends see the joints across them
+            below = sorted(self.unwrap(k, t, (a+b)/2)+d for t in below for d in (-path.length, 0., path.length))
         """fit_interval spaces pieces by arc length along the course line; on
         the inside of a curve the real gap between the rectangular footprints
         is smaller.  Refit with a larger minimum joint until the real gaps
@@ -284,61 +319,146 @@ class OpeningWall(Wall):
                 best = (short, pieces, gap)
             if short <= 1e-6:
                 break
-            p["min_head"] += short + 0.5
+            # Rings lose several mm of joint on the inside face of every
+            # brick: step from the joint the layout used, not from min_head,
+            # or six refits run out before the joints open up.
+            p["min_head"] = (max(p["min_head"], gap) if path.closed else p["min_head"]) + short + 0.5
             p["head_joint"] = max(p["head_joint"], p["min_head"])
             p["max_head"] = max(p["max_head"], p["min_head"])
         return best[1], best[2]
 
+    def nudge_inside(self, b, lo, hi, centre):
+        """Last resort of the boundary fit, for a piece that cannot be cut
+        short enough (already the minimum piece): move it along the course
+        until its footprint is inside [lo, hi], by at most max_head and only
+        if every head joint around it stays >= min_head.  True if it worked
+        (b moved); False leaves b at centre."""
+        path = self.paths[b.k]
+
+        def place(s):
+            b.s = b.s0 = b.st = s % path.length if path.closed else s
+        s = centre
+        for _ in range(4):
+            ss = self.region_positions(b)
+            over, under = lo-min(ss), max(ss)-hi
+            if over <= 1e-5 and under <= 1e-5: break
+            s += over+.01 if over > under else -(under+.01)
+            place(s)
+        ss = self.region_positions(b)
+        ok = (min(ss) >= lo-1e-5 and max(ss) <= hi+1e-5 and abs(s-centre) <= self.p["max_head"]
+              and all(g >= self.p["min_head"]-1e-6 for _, g in self.head_gaps(b)))
+        if not ok: place(centre)
+        return ok
+
+    def ring_region(self, k, center, below):
+        """(start, end) of full closed course k as one region: its closing
+        joint (head_joint wide between the brick footprints, measured like
+        every other joint) sits over a brick centre of the course below
+        (midway between two joints below), the one nearest the far side of
+        the ring from the opening centre."""
+        path = self.paths[k]
+        back = center+path.length/2
+        if len(below) > 1:
+            ring = sorted(below)
+            mids = [(t+u)/2 for t, u in zip(ring, ring[1:])]+[(ring[-1]+ring[0]+path.length)/2]
+            seam = min((self.unwrap(k, m, back) for m in mids), key=lambda m: abs(m-back))
+        else:
+            seam = back
+        # arc-length joint whose real (inside-face) gap is head_joint
+        hj, half = self.p["head_joint"], self.L/2
+        g = hj
+        for _ in range(4):
+            real = rect_gap(self.footprint(Brick(k, -1, seam-g/2-half, self.L)),
+                            self.footprint(Brick(k, -1, seam+g/2+half, self.L)))
+            if real >= hj-.01: break
+            g += hj-real
+        return seam+g/2, seam+path.length-g/2
+
     def place_regions(self):
         o = self.openings[0]
         for k, path in enumerate(self.paths):
-            if path.closed: raise ValueError("Openings currently require an open wall, not a closed loop")
             center = o["center_fraction"]*path.length
             lo, hi = center-o["width_mm"]/2, center+o["width_mm"]/2
             clearance = o["bearing_mm"]+self.p["min_head"] if o["lintel"] else o["min_piece_mm"]
-            if lo < clearance or path.length-hi < clearance:
+            if path.closed:
+                if path.length-o["width_mm"] < 2*clearance:
+                    raise ValueError(f"Opening does not leave enough jamb/bearing width round ring course {k}")
+            elif lo < clearance or path.length-hi < clearance:
                 raise ValueError(f"Opening does not leave enough jamb/bearing width on course {k}")
+            below = self.joints_below(k)
             available = [(0., path.length)]
             lintel = None
             if o["bottom_course"] <= k < o["head_course"]:
-                available = [(0., lo), (hi, path.length)]
-            elif k == o["head_course"] and o["lintel"]:
+                available = [(hi, lo+path.length)] if path.closed else [(0., lo), (hi, path.length)]
+            elif path.closed:
+                available = [self.ring_region(k, center, below)]
+                self.ring_courses.add(k)
+            if k == o["head_course"] and o["lintel"]:
                 a, b = lo-o["bearing_mm"], hi+o["bearing_mm"]
                 lintel = (a, b)
-            below = self.joints_below(k)
             self.courses[k] = []
             gaps = []
             for region, (a, b) in enumerate(available):
                 pieces, gap = self.fit_region(a, b, k, o, below)
                 gaps.append(gap)
                 for s, length in pieces:
+                    if path.closed: s %= path.length
                     brick = Brick(k, len(self.courses[k]), s, length)
                     self.courses[k].append(brick)
                     self.regions[brick] = (region, a, b)
                     self.kinds[brick] = "full" if abs(length-self.L)<1e-5 else "half" if abs(length-self.L/2)<1e-5 else "custom"
             if lintel:
                 a, b = lintel
-                brick = Brick(k, len(self.courses[k]), (a+b)/2, b-a)
+                brick = Brick(k, len(self.courses[k]), ((a+b)/2) % path.length if path.closed else (a+b)/2, b-a)
                 self.courses[k].append(brick)
                 self.regions[brick] = (-1, a, b)
                 self.kinds[brick] = "lintel"
                 self.lintel_opening[brick] = (lo, hi, o["bearing_mm"])
+                if path.closed:
+                    # A straight lintel centred on a ring has its ends outside
+                    # the curve (by about the chord's sagitta).  It never
+                    # moves in repair, so set it sideways over its bearings now.
+                    for _ in range(3):
+                        ov = self.overhang(brick)
+                        if ov is None or abs(ov) < .1: break
+                        brick.u = brick.u0 = brick.ut = brick.u-ov
                 brick.notes.append("Hidden, massless ideal lintel; capacity and deflection assumed; installed before head-course masonry.")
             self.counts[k] = len(self.courses[k])
             self.steps[k] = self.L + sum(gaps)/len(gaps)
         self.boundary_adjustments = []
         for b in self.bricks():
             if self.kinds[b] == "lintel": continue
+            if b.k in self.ring_courses: continue
             _, lo, hi = self.regions[b]
+            path = self.paths[b.k]
+            centre = self.unwrap(b.k, b.s, (lo+hi)/2)
+            anchor = None   # (far end, side) when the piece is shortened from its boundary end
+
             def fits(length):
                 b.length = length
-                ss = [self.paths[b.k].nearest(point)[0] for point in self.footprint(b)]
+                if anchor is not None:
+                    s = anchor[0]-anchor[1]*length/2
+                    b.s = b.s0 = b.st = s % path.length if path.closed else s
+                ss = self.region_positions(b)
                 return min(ss) >= lo-1e-5 and max(ss) <= hi+1e-5
             original = b.length
             if fits(original): continue
             if o["allow_custom"]:
                 lower, upper = o["min_piece_mm"], original
+                if lower <= upper and not fits(lower):
+                    # Shortening about the centre leaves a corner past the
+                    # boundary (inside face of a tight curve): keep the
+                    # piece's inner end and shorten it from the boundary.
+                    b.length = original
+                    side = 1 if min(self.region_positions(b)) < lo-1e-5 else -1
+                    anchor = (centre+side*original/2, side)
                 if lower > upper or not fits(lower):
+                    anchor = None
+                    b.length = original
+                    if self.nudge_inside(b, lo, hi, centre):
+                        b.notes.append(f"Boundary fit: moved {b.s0-centre if not path.closed else self.unwrap(b.k, b.s, centre)-centre:+.2f} mm along the course to avoid the opening.")
+                        self.boundary_adjustments.append({"course": b.k, "index": b.i, "original_length_mm": original, "length_mm": b.length})
+                        continue
                     raise ValueError(f"Course {b.k}: even a {lower:g} mm piece crosses the opening boundary. Adjust the opening or minimum piece length.")
                 for _ in range(35):
                     mid = (lower+upper)/2
@@ -432,15 +552,14 @@ class OpeningWall(Wall):
         fails = super().check(b, s, u)
         if self.p["max_move"] > 0 and (abs((b.s if s is None else s)-b.s0) > self.p["max_move"]+1e-6 or abs((b.u if u is None else u)-b.u0) > self.p["max_move"]+1e-6):
             fails.add("movement_limit")
-        _, lo, hi = self.regions[b]
-        ss = [self.paths[b.k].nearest(point)[0] for point in self.footprint(b, s, u)]
-        if self.kinds[b] != "lintel" and (min(ss)<lo-1e-5 or max(ss)>hi+1e-5): fails.add("opening_boundary")
+        if self.kinds[b] != "lintel" and min(self.boundary_margins(b, s, u)) < -1e-7: fails.add("opening_boundary")
         if self.kinds[b] == "lintel":
             # Require actual contact on both jambs; do not ground/fix this block.
             left, right, bearing = self.lintel_opening[b]
+            mid = (left+right)/2
             contacts = self.supports(b, s, u)
-            areas = [sum(area for c, area, _ in contacts if c.s < left),
-                     sum(area for c, area, _ in contacts if c.s > right)]
+            areas = [sum(area for c, area, _ in contacts if self.unwrap(c.k, c.s, mid) < left),
+                     sum(area for c, area, _ in contacts if self.unwrap(c.k, c.s, mid) > right)]
             if min(areas) < self.p["min_contact"]*bearing*self.W:
                 fails.add("lintel_bearing")
             else:

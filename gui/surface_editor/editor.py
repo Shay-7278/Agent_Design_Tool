@@ -39,6 +39,7 @@ import rhino3dm
 
 from .model import NurbsModel
 from . import refit, wall_view
+from .topology import closed_u, weld_u
 
 AXIS_IDX = {"x": 0, "y": 1, "z": 2}
 L1_SOLVERS = ("rbe", "cra_penalty")  # pc/params.py SOLVERS; first = start value
@@ -301,7 +302,9 @@ class SurfaceEditor:
         self._gesture_active = False
 
     def _sync_scene(self) -> None:
-        """Push self.cps into model, surface mesh, control polygon and handles."""
+        """Push self.cps into model, surface mesh, control polygon and handles.
+        A closed ring (shelter) stays closed: its two seam columns are welded."""
+        self.cps = weld_u(self.model.control_points(), self.cps)
         self.model.set_control_points(self.cps)
         pts = self.model.evaluate(self.res, self.res)
         self.grid.points = pts.reshape(-1, 3, order=self.flat_order)
@@ -360,10 +363,15 @@ class SurfaceEditor:
             new = orig + axis * float(np.dot(new - orig, axis))
 
         delta = new - orig
+        ring = closed_u(self.cps)  # before the move opens the seam
         self.cps[i, j] = new
         if self.soft > 1e-3:
             ii, jj = np.meshgrid(np.arange(self.n), np.arange(self.m), indexing="ij")
-            d2 = (ii - i) ** 2 + (jj - j) ** 2
+            di = np.abs(ii - i)
+            if ring:
+                # round the ring: the last column is the first one again
+                di = np.minimum(di % (self.n - 1), (self.n - 1) - di % (self.n - 1))
+            d2 = di ** 2 + (jj - j) ** 2
             sigma = 0.4 + self.soft * 0.8  # tight: a 6x6 grid has no far CPs
             w = np.exp(-d2 / (2.0 * sigma**2))
             w[i, j] = 0.0  # center already moved
