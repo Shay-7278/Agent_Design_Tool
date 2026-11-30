@@ -57,6 +57,10 @@ DEFAULTS = {
     "end_max_cantilever": None,  # bond layout (end_support): how far an end-fill piece may run past
                                # the end of its contact with the course below, along the course
                                # [mm]; None -> brickL / 4; <= 0 = no limit
+    "bond_shift": 25.0,        # window walls: the bond bricks nearest a course end (jamb, free wall
+                               # end, span over the opening) may sit off the joint below by up to
+                               # this [mm] (tapering over 3 bricks) so the end closes with whole
+                               # or half bricks; 0 = bond bricks stay centred on their joints
     "max_drop": 10,            # QP L0 repair: most bricks dropped per call where no position
                                # with enough contact exists (l0qp.py); 0 = never drop
     "stage_check": True,       # construction stages (stages.py): after L1, solve the wall after
@@ -86,7 +90,7 @@ def resolve_params(given):
     for k in ("brickL", "brickW", "brickH", "mortar_t", "head_joint", "min_head",
               "max_head", "face_offset", "density", "mu", "f_t", "SF", "min_contact", "min_balance",
               "move_step", "min_step", "slide_step", "tmax", "amin", "cra_timeout", "qp_trust",
-              "max_rotation", "qp_smooth", "end_tol", "end_overrun", "stage_f_t"):
+              "max_rotation", "qp_smooth", "end_tol", "end_overrun", "stage_f_t", "bond_shift"):
         p[k] = float(p[k])
     for k in ("max_iter", "nmax", "qp_max_iter", "max_drop", "stage_max_tries"):
         p[k] = int(p[k])

@@ -353,15 +353,34 @@ class OpeningWall(Wall):
         (Wall.place_bond): a full brick centred over each head joint of the
         course below that falls inside the region (Wall._bond_middle sets the
         joints, adding or removing a brick where the course grows or shrinks,
-        e.g. over the opening), then each end is filled by fill_end.
-        Returns (pieces [(s, length)], mean joint) or None (no joint below
-        inside the region, or an end that cannot be filled)."""
+        e.g. over the opening), then each end is filled by fill_end and each
+        span between runs by fill_span.  The bond bricks nearest an end or a
+        span may move off their joint by up to bond_shift so the end closes
+        with whole or half bricks (_best_end, _best_span); two joints below
+        closer than a brick (either side of a half brick) carry one bond
+        brick.  Returns (pieces [(s, length)], mean joint) or None (no joint
+        below inside the region, or an end that cannot be filled)."""
         path, p, L = self.paths[k], self.p, self.L
         free = (False, False) if path.closed else (a <= 1e-6, b >= path.length-1e-6)
         if path.closed:
             below = [self.unwrap(k, t, (a+b)/2)+d for t in below for d in (-path.length, 0., path.length)]
         ts = sorted(t for t in below if a-1e-6 <= t-L/2 and t+L/2 <= b+1e-6)
         if not ts: return None
+        # Two joints either side of a half brick below (about half a brick
+        # plus a joint apart) cannot both carry a centred brick: bond over
+        # the one that leaves the spacing to its neighbours nearest a brick +
+        # joint.  (Joints round a whole brick can be closer than a brick +
+        # min_head in arc length on a curve, and keep their bond bricks.)
+        pitch, i = L+p["head_joint"], 0
+        while i < len(ts)-1:
+            if ts[i+1]-ts[i] < 0.75*L:
+                def cost(keep):
+                    nb = [t for t in (ts[i-1] if i > 0 else None, ts[i+2] if i+2 < len(ts) else None) if t is not None]
+                    return sum((abs(keep-t)-pitch*round(abs(keep-t)/pitch))**2 for t in nb)
+                drop = i if cost(ts[i+1]) < cost(ts[i]) else i+1
+                del ts[drop]
+            else:
+                i += 1
         # Runs of joints below, split where they stop for more than two bricks
         # (over the opening, for the course above it): each run is bonded on
         # its own and the span between runs is filled by fill_span, so the
@@ -381,27 +400,192 @@ class OpeningWall(Wall):
             ss = [[t, L] for t in ss if a-1e-6 <= t-L/2 and t+L/2 <= b+1e-6]
             if ss: bonded.append(ss)
         if not bonded: return None
+        # Ends first, then the spans between runs; each may move the bond
+        # bricks at its end of a run (bond_shift), never the outermost brick
+        # of a run end already settled.
         fills = []
-        for left, right in zip(bonded, bonded[1:]):
-            span = self.fill_span(k, tuple(left[-1]), tuple(right[0]), below, o["allow_custom"])
-            if span is None: return None
-            fills += span
-        middle = [m for ss in bonded for m in ss]
-        for end, (bound, sign) in enumerate(((a, -1), (b, 1))):
-            outer = bonded[0][0] if sign < 0 else bonded[-1][-1]
-            fill = self.fill_end(k, (outer[0], outer[1]), bound, sign, free[end], o, below)
-            if fill is None: return None
-            pieces, trim = fill
-            if trim is not None:
-                # the outermost bond brick is cut to make room for the closer
-                # (its inner end stays where it was)
-                if len(middle) == 1 and outer[1] < L-1e-5: return None    # cut from both sides
-                outer[0] += sign*(trim-outer[1])/2
-                outer[1] = trim
+        if len(bonded) == 1:
+            # both ends of one run share the slack of its joints
+            best = self._best_ends(k, bonded[0], a, b, free, o, below)
+            if best is None: return None
+            bonded[0] = best[0]
+            fills += best[1]+best[2]
+        else:
+            for bound, sign, is_free in ((a, -1, free[0]), (b, 1, free[1])):
+                ri = 0 if sign < 0 else len(bonded)-1
+                best = self._best_end(k, bonded[ri], bound, sign, is_free, o, below)
+                if best is None: return None
+                bonded[ri], pieces = best
+                fills += pieces
+        for i in range(len(bonded)-1):
+            best = self._best_span(k, bonded[i], bonded[i+1], below, o)
+            if best is None: return None
+            bonded[i], bonded[i+1], pieces = best
             fills += pieces
+        middle = [m for ss in bonded for m in ss]
         pieces = sorted([(t, ln) for t, ln in middle]+fills)
         joints = [t2-l2/2-(t1+l1/2) for (t1, l1), (t2, l2) in zip(pieces, pieces[1:])]
         return pieces, (sum(joints)/len(joints) if joints else p["head_joint"])
+
+    def _shifts(self, step):
+        """Trial moves of a run end [mm]: 0, then outward in both directions
+        up to bond_shift."""
+        cap = max(0., self.p.get("bond_shift", 0.))
+        out = [0.]
+        n = int(cap/step+1e-9)
+        for i in range(1, n+1):
+            out += [-i*step, i*step]
+        return out
+
+    def _shift_run(self, k, run, side, d, settled=0):
+        """Copy of a bond run (list of [s, length], sorted) with the brick at
+        its side end (-1 = start, +1 = end) moved along the course by d [mm].
+        The bricks inward from it are pushed (or pulled) along only as far as
+        needed to keep each joint in [min_head, max_head] (real gap between
+        the footprints), so no brick moves more than d.  The `settled` bricks
+        at the other end never move.  None if they would have to."""
+        out = [list(m) for m in run]
+        if abs(d) < 1e-9: return out
+        movable = len(out)-settled
+        if movable <= 0: return None
+        order = list(range(len(out))) if side < 0 else list(range(len(out)-1, -1, -1))
+        lo, hi = self.p["min_head"], self.p["max_head"]
+        out[order[0]][0] += d
+
+        def gap(i, j):
+            return rect_gap(self.footprint(Brick(k, -1, out[i][0], out[i][1])),
+                            self.footprint(Brick(k, -1, out[j][0], out[j][1])))
+        for n in range(1, len(order)):
+            i, j = order[n-1], order[n]
+            moved = False
+            for _ in range(6):
+                g = gap(i, j)
+                if g < lo+.05: delta = -side*(lo+.1-g)       # push inward
+                elif g > hi: delta = side*(g-hi+.05)        # pull outward
+                else: break
+                if n >= movable: return None
+                out[j][0] += delta
+                moved = True
+            g = gap(i, j)
+            if not lo-1e-6 <= g <= hi+.1: return None
+            if not moved: break
+        return out
+
+    def _count_cut(self, pieces):
+        L = self.L
+        return sum(min(abs(ln-L), abs(ln-L/2)) > 1e-5 for _, ln in pieces)
+
+    def _seq_joints(self, seq):
+        seq = sorted(seq)
+        return [(t1+l1/2+t2-l2/2)/2 for (t1, l1), (t2, l2) in zip(seq, seq[1:])]
+
+    def _end_options(self, k, run, bound, sign, free, o, below, settled=0):
+        """Ways to fill one end of a bond run (fill_end): the run's end brick
+        moved by up to bond_shift (_shift_run) and, at a jamb, the run without
+        its outermost brick (its space filled instead).  Returns a list of
+        (penalty, drop, d, run, end pieces).
+
+        Penalty (lower is better): 100 per stacked joint near this end, at a
+        jamb 30 per cut piece (a trimmed bond brick, or one left over the
+        opening for the boundary fit to shorten, counts) and 5 for leaving
+        out the outermost bond brick; at a free wall end 40 per quarter brick
+        left open at the edge and 10 if the course end is more than 20 mm from
+        it; 0.2 per mm moved."""
+        p, L = self.p, self.L
+        out = []
+        drops = (0,) if free or len(run)-settled < 2 else (0, 1)
+        for drop in drops:
+            base = run if not drop else (run[1:] if sign < 0 else run[:-1])
+            for d in self._shifts(1.):
+                r = self._shift_run(k, base, sign, d, settled)
+                if r is None: continue
+                outer = r[0] if sign < 0 else r[-1]
+                gap = (bound-(outer[0]+sign*outer[1]/2))*sign
+                if gap < -(p["end_overrun"] if free else 0.)-1e-6: continue
+                fill, clear = None, 0.
+                if not free:
+                    clear = self._corner_clear(k, outer, sign, bound)
+                    # a moved brick's corners must stay off the opening
+                    if abs(d) > 1e-9 and clear < -1e-6: continue
+                    # flush: its nearest corner within min_head of the jamb
+                    # (on a curve the centre line is then still short of it)
+                    if -1e-6 <= clear <= p["min_head"]: fill = ([], None)
+                if fill is None:
+                    fill = self.fill_end(k, tuple(outer), bound, sign, free, o, below)
+                if fill is None: continue
+                pieces, trim = fill
+                if trim is not None:
+                    if outer[1] < L-1e-5: continue     # cut from both sides
+                    outer[0] += sign*(trim-outer[1])/2   # inner end stays
+                    outer[1] = trim
+                near = r[:4] if sign < 0 else r[-4:]    # joints near this end
+                seq = [tuple(m) for m in near]+list(pieces)
+                pen = 100.*self._straight(self._seq_joints(seq), below)+.2*abs(d)
+                if free:
+                    last = max(seq, key=lambda q: sign*(q[0]+sign*q[1]/2))
+                    left = (bound-(last[0]+sign*last[1]/2))*sign
+                    pen += 40.*int(max(left, 0.)/(L/4))+10.*(left > 20.)+.01*max(left, 0.)
+                else:
+                    cross = not pieces and trim is None and clear < -1e-6
+                    pen += 30.*(self._count_cut(seq)+cross)+5.*drop
+                out.append((pen, drop, d, r, list(pieces)))
+        return out
+
+    def _best_end(self, k, run, bound, sign, free, o, below, settled=0):
+        """Best single end fill (_end_options): (run, end pieces) or None."""
+        opts = self._end_options(k, run, bound, sign, free, o, below, settled)
+        if not opts: return None
+        best = min(opts, key=lambda q: q[0])
+        return best[3], best[4]
+
+    def _best_ends(self, k, run, a, b, free, o, below):
+        """Both ends of a single bond run, one after the other: the first end
+        takes its best fill (_end_options), the second is filled on the run
+        as moved by the first, without moving the first end's outer brick.
+        Both orders are tried and the lower total penalty wins (on a short
+        run the end filled first uses up the slack of the joints).  Returns
+        (run, start pieces, end pieces) or None."""
+        best = None
+        for first in (-1, 1):
+            ends = {-1: (a, free[0]), 1: (b, free[1])}
+            bound, is_free = ends[first]
+            opts = self._end_options(k, run, bound, first, is_free, o, below)
+            if not opts: continue
+            p1, _, _, r1, pcs1 = min(opts, key=lambda q: q[0])
+            bound, is_free = ends[-first]
+            opts = self._end_options(k, r1, bound, -first, is_free, o, below, settled=1)
+            if not opts: continue
+            p2, _, _, r2, pcs2 = min(opts, key=lambda q: q[0])
+            if best is None or p1+p2 < best[0]:
+                best = (p1+p2, r2, pcs1 if first < 0 else pcs2, pcs2 if first < 0 else pcs1)
+        return None if best is None else best[1:]
+
+    def _best_span(self, k, left_run, right_run, below, o):
+        """Fill the span between two bond runs (fill_span, e.g. over the
+        opening on the head course), trying the facing end bricks of both runs
+        moved by up to bond_shift (one side, the other, or both apart).  The
+        runs' outer bricks (the course ends) stay.  Fewest stacked joints,
+        then fewest cut pieces, then the smallest move.  Returns (left run,
+        right run, span pieces) or None."""
+        best = None
+        moves = []
+        for d in self._shifts(2.5):
+            moves += [(d, 0.), (0., d), (d, -d)]
+        seen = set()
+        for dl, dr in moves:
+            if (dl, dr) in seen: continue
+            seen.add((dl, dr))
+            lr = self._shift_run(k, left_run, 1, dl, 1)
+            rr = self._shift_run(k, right_run, -1, dr, 1)
+            if lr is None or rr is None: continue
+            span = self.fill_span(k, tuple(lr[-1]), tuple(rr[0]), below, o["allow_custom"])
+            if span is None: continue
+            seq = [tuple(lr[-1])]+list(span)+[tuple(rr[0])]
+            key = (self._straight(self._seq_joints(seq), below), self._count_cut(span), abs(dl)+abs(dr))
+            if best is None or key < best[0]:
+                best = (key, lr, rr, list(span))
+            if key[:2] == (0, 0) and abs(dl)+abs(dr) < 1e-9: break
+        return None if best is None else best[1:]
 
     def free_start_region(self, a, b, k, o):
         """Region [a, b] of course k with nothing below (course 0) and a free
@@ -497,6 +681,13 @@ class OpeningWall(Wall):
             if over <= 1e-6: break
             c -= over+.01
         return inner+sign*c/2, c
+
+    def _corner_clear(self, k, piece, sign, bound):
+        """Smallest distance [arc mm] from a corner of piece = (s, length) to
+        the region bound at its sign end (negative: past the bound)."""
+        path = self.paths[k]
+        pos = [self.unwrap(k, path.nearest(q)[0], piece[0]) for q in self.footprint(Brick(k, -1, piece[0], piece[1]))]
+        return min((bound-x)*sign for x in pos)
 
     def _closer_ok(self, closer, o):
         return o["min_piece_mm"]-1e-6 <= closer[1] <= self.L+1e-6

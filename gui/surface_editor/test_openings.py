@@ -32,7 +32,7 @@ class OpeningTests(unittest.TestCase):
         r = run_opening_check(json.loads(fixture.read_text()), False)
         self.assertIsNone(r["fatal"])
         self.assertTrue(r["l0_pass"])
-        self.assertEqual(len(r["bricks"]), 331)
+        self.assertEqual(len(r["bricks"]), 325)
         # jamb closers are sized for the curve when laid, so the boundary fit
         # has nothing left to shorten
         self.assertEqual(len(r["boundary_adjustments"]), 0)
@@ -93,6 +93,40 @@ class OpeningTests(unittest.TestCase):
                         if w.kinds[b] == "custom":
                             near_jamb = (lo > 1e-6 and j <= 1) or (hi < length-1e-6 and j >= len(region)-2)
                             self.assertTrue(near_jamb, (lo, hi, j, len(region)))
+
+    def test_one_cut_piece_per_jamb_and_closed_wall_ends(self):
+        # the 2026-11-29 GUI run (window_ends_job.json): the bond bricks next
+        # to a course end may sit up to bond_shift off their joint, so jambs
+        # close with whole or half bricks where they can and never with two
+        # cut pieces side by side; free wall ends get their half brick
+        # instead of a ~100 mm hole, and the head course over the lintel
+        # stays bonded (no stacked joints)
+        for name in ("curved_opening_job.json", "window_ends_job.json"):
+            w, p = self.opening_wall(name)
+            cuts, open_ends, stacked = 0, 0, 0
+            for k, row in enumerate(w.courses):
+                row = sorted([b for b in row if w.kinds[b] != "lintel"], key=lambda b: b.s)
+                cuts += sum(w.kinds[b] == "custom" for b in row)
+                for a, b in zip(row, row[1:]):
+                    if w.regions[a][0] != w.regions[b][0]: continue
+                    with self.subTest(fixture=name, course=k, piece=a.i):
+                        self.assertFalse(w.kinds[a] == w.kinds[b] == "custom")
+                    if k:
+                        jt = (a.s+a.length/2+b.s-b.length/2)/2
+                        stacked += min(abs(jt-t) for t in w.joints_below(k)) < p["brickL"]/4
+                length = w.paths[k].length
+                open_ends += (row[0].s-row[0].length/2 > 25) + (length-row[-1].s-row[-1].length/2 > 25)
+            self.assertEqual(len(w.boundary_adjustments), 0, name)
+            self.assertEqual(stacked, 0, name)
+            self.assertLessEqual(open_ends, 1, name)
+            self.assertLessEqual(cuts, 8, name)
+
+    def test_bond_shift_zero_keeps_bricks_on_their_joints(self):
+        w, p = self.opening_wall()
+        self.assertEqual(p["bond_shift"], 25.)
+        self.assertEqual(len(w._shifts(1.)), 51)
+        w.p = dict(p, bond_shift=0.)
+        self.assertEqual(w._shifts(1.), [0.])
 
     def test_wavy_window_wall_keeps_the_bond(self):
         # the GUI run that showed stacked joints under the opening: courses
