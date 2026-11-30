@@ -234,14 +234,21 @@ def clamp_paths(paths, p):
     lim = max(0.0, p["max_overhang"] - CLAMP_MARGIN)
     half = 0.5 * p["brickL"]
     allow = max(0.0, 0.25 * p["brickL"] - p["min_balance"] - CLAMP_MARGIN)
-    out, moves, trims, switched = [paths[0]], [0.0], [0.0], []
+    stage = bool(p.get("stage_fit"))
+    reach = max(0.0, 0.5 * p["brickW"] - p.get("stage_fit_margin", 0.0))
+    out, moves, trims, switched, tight = [paths[0]], [0.0], [0.0], [], [0]
+    if stage:
+        paths[0].hist = [[] for _ in paths[0].pts]
     for k in range(1, len(paths)):
         lo, surf = out[k - 1], paths[k]
         if surf.closed != lo.closed:
+            if stage:
+                surf.hist = [[] for _ in surf.pts]     # a new column starts here
             out.append(surf)
             moves.append(0.0)
             trims.append(0.0)
             switched.append(k)
+            tight.append(0)
             continue
         closed = surf.closed
         if closed:
@@ -253,7 +260,8 @@ def clamp_paths(paths, p):
             cut = max(s_a - ea, eb - s_b, 0.0)
         n = max(2, int(math.ceil((s_b - s_a) / CLAMP_STEP)) + (0 if closed else 1))
         ss = [s_a + (s_b - s_a) * i / (n if closed else n - 1) for i in range(n)]
-        base, nrm, off, lag = [], [], [], []
+        base, nrm, off, lag, hists, bounds = [], [], [], [], [], []
+        n_tight = 0
         for s in ss:
             o = lo.point(s)
             tx, ty = lo.tangent(s, half)
@@ -261,10 +269,19 @@ def clamp_paths(paths, p):
             hit = _ray_hit(surf, o, nv)
             if hit is None:
                 hit = -surf.nearest(o)[1]       # no crossing: sideways distance instead
+            if stage:
+                h = _column_at(lo, s)
+                e, lo_b, hi_b, ok = _stage_pick(h, hit, lim, reach,
+                                                min(STAGE_LOOK, len(paths) - 1 - k))
+                n_tight += 0 if ok else 1
+                hists.append(h)
+                bounds.append((lo_b, hi_b))
+            else:
+                e = max(-lim, min(lim, hit))
             base.append(o)
             nrm.append(nv)
-            off.append(max(-lim, min(lim, hit)))
-            lag.append(max(0.0, abs(hit) - lim))   # how far the line stays behind the surface
+            off.append(e)
+            lag.append(abs(hit - e))            # how far the line stays behind the surface
 
         def nbrs(i, w):
             return [(i + j) % n if closed else min(max(i + j, 0), n - 1) for j in range(-w, w + 1)]
@@ -297,11 +314,117 @@ def clamp_paths(paths, p):
             fy = sum(pts[j][1] for j in js) / len(js)
             fair.append(((1.0 - wl[i]) * pts[i][0] + wl[i] * fx, (1.0 - wl[i]) * pts[i][1] + wl[i] * fy))
         pts = fair
+        if stage:
+            # smoothing can push a point past its column bounds: clamp the
+            # sideways part again (keep the part along the course), then
+            # carry the column history up to the new line
+            new_h = []
+            for i in range(n):
+                o, nv = base[i], nrm[i]
+                dx, dy = pts[i][0] - o[0], pts[i][1] - o[1]
+                e = dx * nv[0] + dy * nv[1]
+                ec = max(bounds[i][0], min(bounds[i][1], e))
+                if ec != e:
+                    pts[i] = (pts[i][0] + (ec - e) * nv[0], pts[i][1] + (ec - e) * nv[1])
+                new_h.append(_column_up(hists[i], ec))
         line = Path2(pts, closed)
+        if stage:
+            line.hist = new_h[:len(line.pts)]
         out.append(line)
         moves.append(max(abs(surf.nearest(q)[1]) for q in pts[::5]))
         trims.append(cut)
-    return out, moves, trims, switched
+        tight.append(n_tight)
+    return out, moves, trims, switched, tight
+
+
+# -- construction-stage fit (p["stage_fit"]) ---------------------------------
+#
+# At each point along the wall the courses form a column.  While the wall is
+# built, the courses above any course j (as laid so far) must have their
+# centre within course j's bed: |mean(x_i, i = j+1..K) - x_j| <= reach, with
+# x the sideways position of each course there and reach = brickW / 2 -
+# stage_fit_margin (equal weight per course).  A column entry per course j
+# below holds (D = x_top - x_j, A = sum(x_i - x_j, i = j+1..top), c = number
+# of courses above j).  It ignores the load spread along the wall and the
+# stiffness of a wall curved in plan, so it is conservative there; the stage
+# check (stages.py) is the real test.
+
+def _column_at(line, s):
+    """Column history of the point of `line` nearest to arc position s."""
+    import bisect
+    hist = line.hist
+    if not hist:
+        return []
+    if line.closed:
+        s = s % line.length
+    s = max(0.0, min(line.length, s))
+    i = bisect.bisect_left(line.cum, s)
+    if i > 0 and (i >= len(line.cum) or s - line.cum[i - 1] < line.cum[i] - s):
+        i -= 1
+    return hist[min(i, len(hist) - 1)]
+
+
+def _stage_bounds(hist, lim, reach):
+    """Sideways offset interval of the next course over a point with column
+    history hist: within max_overhang (lim), the course below (|e| <= reach,
+    j = top), and for every course j further down, the centre of the courses
+    above j within reach of it.  Returns (low, high, feasible); when the
+    bounds cross, both are the middle of the crossing (the least violation)."""
+    low, high = -min(lim, reach), min(lim, reach)
+    for D, A, c in hist:
+        n = c + 1
+        low = max(low, -reach * n - A - D)
+        high = min(high, reach * n - A - D)
+    if low <= high:
+        return low, high, True
+    mid = 0.5 * (low + high)
+    return mid, mid, False
+
+
+def _column_up(hist, e):
+    """Column history one course up, the new course offset e sideways."""
+    out = [(D + e, A + D + e, c + 1) for D, A, c in hist]
+    out.append((e, e, 1))
+    return out
+
+
+STAGE_LOOK = 8      # stage_fit: courses simulated ahead (_stage_pick)
+STAGE_SCAN = 2.0    # stage_fit: step of the offsets tried back from the target [mm]
+
+
+def _recoverable(hist, lim, reach, ahead):
+    """True when `ahead` more courses can be laid over a column with history
+    hist, each staying as close over the one below as the rule allows (so
+    it steps back at most max_overhang where it has to)."""
+    for _ in range(ahead):
+        low, high, ok = _stage_bounds(hist, lim, reach)
+        if not ok:
+            return False
+        hist = _column_up(hist, max(low, min(high, 0.0)))
+    return True
+
+
+def _stage_pick(hist, target, lim, reach, ahead):
+    """Offset of the next course: the one closest to target within the
+    column bounds after which the courses above can still meet the rule
+    (_recoverable).  Returns (offset, low, high, feasible); [low, high] is
+    the range smoothing may move it in (the bounds, cut at the offset on the
+    side the target was cut back from)."""
+    low, high, ok = _stage_bounds(hist, lim, reach)
+    if not ok:
+        return low, low, high, False
+    e = max(low, min(high, target))
+    step = STAGE_SCAN if e >= 0.0 else -STAGE_SCAN      # try back towards the other side
+    tried = e
+    while low - 1e-9 <= tried <= high + 1e-9:
+        if ahead <= 0 or _recoverable(_column_up(hist, tried), lim, reach, ahead):
+            if tried < e:
+                return tried, low, tried, True
+            if tried > e:
+                return tried, tried, high, True
+            return tried, low, high, True
+        tried -= step
+    return e, low, high, False
 
 
 def fit_sections(sections, p):
@@ -315,7 +438,7 @@ def fit_sections(sections, p):
     secs = [(offset_polyline(pts, closed, p["face_offset"]), closed) for pts, closed in sections]
     secs = align_sections(secs)
     surface = [Path2(pts, closed) for pts, closed in secs]
-    paths, moves, trims, switched = clamp_paths(surface, p)
+    paths, moves, trims, switched, tight = clamp_paths(surface, p)
 
     counts, joints = [], []
     for k, path in enumerate(paths):
@@ -337,4 +460,4 @@ def fit_sections(sections, p):
         counts.append(n)
         joints.append(j)
     return paths, counts, joints, {"surface": surface, "moves": moves, "trims": trims,
-                                   "switched": switched}
+                                   "switched": switched, "tight": tight}

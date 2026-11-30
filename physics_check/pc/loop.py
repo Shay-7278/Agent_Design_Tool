@@ -218,6 +218,13 @@ def log_fit(paths, info, p, log):
                        need[k_worst], k_worst,
                        "; above max_move ({:.0f} mm), L0 cannot pass there".format(p["max_move"])
                        if capped else ""))
+    if p.get("stage_fit"):
+        tight = [k for k, n in enumerate(info.get("tight", [])) if n]
+        log.append("construction-aware fit: the courses above any course keep their centre within "
+                   "{:.0f} mm of its centreline{}".format(
+                       max(0.0, 0.5 * p["brickW"] - p["stage_fit_margin"]),
+                       "; could not everywhere at course(s) " + " ".join(str(k) for k in tight)
+                       if tight else ""))
     moved = [k for k in range(len(paths)) if info["moves"][k] > 0.5 or info["trims"][k] > 0.5]
     if moved:
         k_worst = max(moved, key=lambda k: info["moves"][k])

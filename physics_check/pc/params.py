@@ -80,7 +80,17 @@ DEFAULTS = {
                                # "rbe" = compas_cra with p["solver"] (slow, uses stage_f_t)
     "stage_f_t": 0.0,          # tensile strength during construction [Pa] (wet mortar: 0)
     "stage_max_tries": 6,      # stages with several bricks to hold: most single bricks tried
-                               # as the one held brick (one CRA solve each)
+                               # as the one held brick (one CRA solve each; stage_hold = "all")
+    "stage_hold": "greedy",    # lp stages: which bricks to hold.  "greedy" = a minimal set,
+                               # grown from the bricks held at the stage before (fast);
+                               # "milp" = the fewest (MILP, can hit stage_milp_time on big
+                               # walls); "all" = the upper brick of every tensioned interface
+    "stage_milp_time": 30.0,   # time limit per stage of the "milp" hold search [s]
+    "stage_fit": True,         # construction-aware fit (fit.clamp_paths): build the course
+                               # lines so that, at every point, the courses above any course
+                               # keep their centre over its bed while the wall goes up (the
+                               # lean may not keep adding up in one direction)
+    "stage_fit_margin": 10.0,  # stage_fit: the centre stays brickW / 2 - this inside the bed [mm]
 }
 
 SOLVERS = ("cra_penalty", "rbe")
@@ -124,13 +134,18 @@ def resolve_params(given):
     for k in ("brickL", "brickW", "brickH", "mortar_t", "head_joint", "min_head",
               "max_head", "face_offset", "close_gap", "density", "mu", "f_t", "SF", "min_contact", "min_balance",
               "move_step", "min_step", "slide_step", "tmax", "amin", "cra_timeout", "qp_trust",
-              "max_rotation", "qp_smooth", "end_tol", "end_overrun", "stage_f_t"):
+              "max_rotation", "qp_smooth", "end_tol", "end_overrun", "stage_f_t",
+              "stage_milp_time", "stage_fit_margin"):
         p[k] = float(p[k])
     for k in ("max_iter", "nmax", "qp_max_iter", "max_drop", "stage_max_tries"):
         p[k] = int(p[k])
-    if isinstance(p["stage_check"], str):
-        p["stage_check"] = p["stage_check"].strip().lower() not in ("0", "false", "no", "off", "")
-    p["stage_check"] = bool(p["stage_check"])
+    for k in ("stage_check", "stage_fit"):
+        if isinstance(p[k], str):
+            p[k] = p[k].strip().lower() not in ("0", "false", "no", "off", "")
+        p[k] = bool(p[k])
+    p["stage_hold"] = str(p["stage_hold"]).strip().lower()
+    if p["stage_hold"] not in ("greedy", "milp", "all"):
+        raise ValueError("stage_hold must be greedy, milp or all, got {!r}".format(p["stage_hold"]))
     for k in ("end_support", "corbel", "l1_stack"):
         if isinstance(p[k], str):
             p[k] = p[k].strip().lower() not in ("0", "false", "no", "off", "")
