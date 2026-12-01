@@ -92,6 +92,11 @@ class SurfaceEditor:
         self.wall_actors: list = []
         self.wall_visible = True
         self.wall_label = ""
+        # bricks the construction-stage check says must be held while
+        # building (key h / the AI window's checkbox)
+        self.hold_actors: list = []
+        self.show_holds = True
+        self.hold_label = ""
         self._wall_result_path: Path | None = None
         self._refit_busy = False
         self._refit_done = False
@@ -168,6 +173,7 @@ class SurfaceEditor:
         p.add_key_event("b", self.reset)
         p.add_key_event("s", self.save)
         p.add_key_event("v", self.toggle_wall)
+        p.add_key_event("h", lambda: self.hold_key())   # late-bound: the AI window replaces hold_key
         p.add_key_event("a", self.start_refit)
         p.add_key_event("l", self.toggle_solver)
 
@@ -176,6 +182,7 @@ class SurfaceEditor:
             "x/y/z: axis lock   g: free\n"
             "u: undo   b: reset edits\n"
             "v: toggle fitted wall\n"
+            "h: highlight bricks to hold (magenta)\n"
             "a: re-fit bricks to current surface\n"
             "l: L1 solver rbe / cra_penalty\n"
             "mortar t slider: bed joint used by 'a'\n"
@@ -493,7 +500,47 @@ class SurfaceEditor:
             self.wall_actors.append(a)
         self.wall_visible = True
         self.wall_label = wall_view.result_summary(result, result_path)
-        self._status(f"wall: {self.wall_label}")
+        self._show_holds_of(result)
+        self._status(f"wall: {self.wall_label}" + (f" · {self.hold_label}" if self.hold_label else ""))
+
+    def _show_holds_of(self, result: dict) -> None:
+        """Highlight the bricks to hold (result["stages"]["holds"]): a
+        magenta box around each, labelled with the stages it is held for."""
+        for a in self.hold_actors:
+            self.plotter.remove_actor(a)
+        self.hold_actors = []
+        self.hold_label = wall_view.hold_summary(result)
+        hold = wall_view.hold_mesh(result)
+        if hold is None:
+            return
+        boxes, pts, labels = hold
+        self.hold_actors.append(self.plotter.add_mesh(
+            boxes, color=wall_view.HOLD_COLOR, opacity=0.9, name="wall_hold", smooth_shading=True))
+        self.hold_actors.append(self.plotter.add_point_labels(
+            pts, labels, name="wall_hold_labels", font_size=12, text_color="#5b0a5b",
+            point_color=wall_view.HOLD_COLOR, point_size=8, shape_opacity=0.75,
+            always_visible=True))
+        self._apply_hold_visibility()
+
+    def _apply_hold_visibility(self) -> None:
+        for a in self.hold_actors:
+            if a is not None:
+                a.SetVisibility(self.wall_visible and self.show_holds)
+
+    def hold_key(self) -> None:
+        """Key h: flip the hold highlight (ai_app routes it through its checkbox)."""
+        self.set_show_holds(not self.show_holds)
+
+    def set_show_holds(self, on: bool) -> None:
+        """Show or hide the highlight of the bricks to hold."""
+        self.show_holds = bool(on)
+        self._apply_hold_visibility()
+        self.plotter.render()
+        if not self.hold_actors:
+            self._status(self.hold_label or "no construction-stage result to show holds from")
+        else:
+            self._status(("bricks to hold shown: " if self.show_holds else "bricks to hold hidden: ")
+                         + self.hold_label)
 
     def toggle_wall(self) -> None:
         if not self.wall_actors:
@@ -503,6 +550,7 @@ class SurfaceEditor:
         for a in self.wall_actors:
             if a is not None:
                 a.SetVisibility(self.wall_visible)
+        self._apply_hold_visibility()
         self.plotter.render()
         self._status(f"wall {'shown' if self.wall_visible else 'hidden'}: {self.wall_label}")
 
