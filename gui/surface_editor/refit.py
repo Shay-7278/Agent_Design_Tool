@@ -5,8 +5,7 @@ workflow) in plain Python:
 
 - course count / Z scale from the surface height (``course_layout`` math);
 - one horizontal section per course at its mid-height, found by sampling
-  U columns, bracketing crossings in V, and linking them into branches
-  (all branches are sent; the solver joins/closes them or uses the longest).
+  U columns, bracketing crossings in V, and linking the longest branch.
   This supports ordinary edits with Z varying in both parameters. It is an
   approximation; highly folded surfaces and multiple branches need care.
 
@@ -72,14 +71,13 @@ def _column_crossings(model: NurbsModel, u: float, vs: np.ndarray, z_col: np.nda
     return sorted(out)
 
 
-def _branches(model: NurbsModel, us: np.ndarray,
-              crossings: list[list[float]], gap_tol: float) -> list[np.ndarray]:
-    """(n, 2) xy polylines of every connected iso-z branch, longest first.
+def _longest_branch(model: NurbsModel, us: np.ndarray,
+                    crossings: list[list[float]], gap_tol: float) -> np.ndarray | None:
+    """(n, 2) xy polyline of the longest connected iso-z branch.
 
-    Mimics GH's contour curves: crossings are linked from column to column
-    by nearest v; a column without crossings ends every open chain.  All
-    chains are kept; the solver joins/closes them (close_gap) or uses the
-    longest.
+    Mimics GH's "pick the longest contour curve": crossings are linked from
+    column to column by nearest v; a column without crossings ends every
+    open chain; the longest chain by chord length wins.
     """
     done: list[list[tuple[float, float, float]]] = []  # (u, v) chains
     active: list[list[tuple[float, float, float]]] = []
@@ -107,17 +105,17 @@ def _branches(model: NurbsModel, us: np.ndarray,
         active = still
     done.extend(active)
 
-    out: list[tuple[float, np.ndarray]] = []
+    best: np.ndarray | None = None
+    best_len = 0.0
     for ch in done:
         if len(ch) < 2:
             continue
         pts = np.array([[model._srf.PointAt(u, v).X, model._srf.PointAt(u, v).Y]
                         for u, v in ch])
         length = np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
-        if length > 0:
-            out.append((length, pts))
-    out.sort(key=lambda item: item[0], reverse=True)
-    return [pts for _length, pts in out]
+        if length > best_len:
+            best, best_len = pts, length
+    return best
 
 
 def extract_sections(
@@ -128,9 +126,8 @@ def extract_sections(
 
     Works on any edited surface: for each course cut height, the iso-z curve
     is found per u-column (bracket from a coarse z scan, then bisection),
-    linked into branches, and each branch is resampled by arc length, like
-    GH's CreateContourCurves.  A course with one branch is written as
-    {"points", "closed"}; with several as {"pieces": [...]}.
+    linked into branches, and the longest branch is resampled by arc length,
+    like GH's CreateContourCurves + longest-curve pick.
     """
     brick_h = float(params.get("brickH", 57.0))
     mortar_t = float(params.get("mortar_t", 10.0))
@@ -157,19 +154,19 @@ def extract_sections(
             _column_crossings(model, u, vs, zcols[i], z_target)
             for i, u in enumerate(us)
         ]
-        branches = _branches(model, us, crossings, gap_tol=0.1 * (dv.T1 - dv.T0))
-        if not branches:
+        pts = _longest_branch(model, us, crossings, gap_tol=0.1 * (dv.T1 - dv.T0))
+        if pts is None:
             raise ValueError(
                 f"course {k}: the surface has no section at z = {z_target:.1f}"
             )
-        pieces = []
-        for pts in branches:
-            closed = bool(np.linalg.norm(pts[0] - pts[-1]) < 1e-6)
-            poly = _resample_arclength(pts, samples + 1)
-            pieces.append({"points": [[float(x), float(y)] for x, y in poly], "closed": closed})
-        # one branch: the plain format (as before); several: all of them, for
-        # the solver to join or close (close_gap) -- as physics_check_gh.py
-        sections.append(pieces[0] if len(pieces) == 1 else {"pieces": pieces})
+        closed = bool(np.linalg.norm(pts[0] - pts[-1]) < 1e-6)
+        poly = _resample_arclength(pts, samples + 1)
+        sections.append(
+            {
+                "points": [[float(x), float(y)] for x, y in poly],
+                "closed": closed,
+            }
+        )
     return z_base, sections
 
 

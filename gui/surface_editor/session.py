@@ -12,7 +12,7 @@ import rhino3dm
 from .model import NurbsModel
 from .operations import apply_operations, local_frame
 from . import refit, wall_view
-from .topology import change_grid, plane
+from .topology import change_grid, plane, cone, closed_u, weld_u
 from .openings import geometry, validate_openings
 
 BASE_LEVEL_TOL = 0.5  # mm
@@ -97,6 +97,7 @@ class DesignSession:
                 "local_axes_world": {name: self.frame[:, k].tolist() for k, name in enumerate(("width", "depth", "height"))},
                 "world_bounds": [e.cps.min(axis=(0, 1)).tolist(), e.cps.max(axis=(0, 1)).tolist()],
                 "control_points_world": e.cps.tolist(), "base_edge": self.base_edge,
+                "closed_ring": closed_u(e.cps),
                 "mortar_t_mm": e.mortar_t,
                 "analysis_status": self.analysis_status(),
                 "openings": copy.deepcopy(e.model.openings),
@@ -110,10 +111,10 @@ class DesignSession:
 
     def execute(self, name, args):
         fields = {"get_surface_state": set(), "edit_surface": {"expected_revision", "operations"},
-                  "add_control_points": {"expected_revision", "direction", "per_span"},
                   "undo_edit": {"expected_revision"}, "redo_edit": {"expected_revision"},
                   "rebuild_surface": {"expected_revision", "count_u", "count_v", "mode", "tolerance_mm"},
                   "new_flat_surface": {"expected_revision", "width_mm", "height_mm", "count_u", "count_v"},
+                  "new_shelter_surface": {"expected_revision", "base_radius_mm", "top_radius_mm", "height_mm", "count_u", "count_v"},
                   "set_opening": {"expected_revision", "opening"}, "remove_opening": {"expected_revision", "opening_id"},
                   "analyze_wall": {"mode"}, "get_analysis_summary": set()}
         if name not in fields or not isinstance(args, dict) or set(args) != fields[name]:
@@ -126,8 +127,7 @@ class DesignSession:
             existing = self.editor.model.openings
             if existing and existing[0]["id"] != candidate[0]["id"]:
                 raise ValueError("One opening is supported. Update its existing ID or remove it first.")
-            params = dict(self.result.get("params", {})) if self.result else {}
-            params.update(getattr(self.editor, "param_overrides", {}))   # --param (editor.py)
+            params = self.result.get("params", {}) if self.result else {}
             effective, _, _ = geometry(self.editor.model, candidate[0], params)
             self.editor.apply_openings(candidate)
             return {"revision": self.revision, "opening": effective,
@@ -145,6 +145,15 @@ class DesignSession:
             if self.editor.wall_visible and self.editor.wall_actors:
                 self.editor.toggle_wall()
             return {"revision": self.revision, "applied": True, "grid_shape": list(self.editor.model.shape)}
+        if name == "new_shelter_surface":
+            self.check_revision(args["expected_revision"])
+            candidate = cone(args["base_radius_mm"], args["top_radius_mm"], args["height_mm"], args["count_u"], args["count_v"])
+            self.editor.replace_surface(candidate, openings=[])
+            if self.editor.wall_visible and self.editor.wall_actors:
+                self.editor.toggle_wall()
+            return {"revision": self.revision, "applied": True, "grid_shape": list(self.editor.model.shape),
+                    "note": "Closed ring wall: control-point columns i=0 and i=last are the same seam and move together. "
+                            "Courses are closed rings; an opening's center_fraction is measured round the ring from the seam (+X)."}
         if name == "rebuild_surface":
             self.check_revision(args["expected_revision"])
             candidate, report = change_grid(self.editor.model._srf, args["count_u"], args["count_v"], args["mode"], args["tolerance_mm"])
@@ -158,7 +167,7 @@ class DesignSession:
             return {"revision": self.revision, "redone": True}
         if name == "edit_surface":
             self.check_revision(args["expected_revision"])
-            candidate = apply_operations(self.editor.cps, args["operations"], self.origin, self.frame)
+            candidate = weld_u(self.editor.cps, apply_operations(self.editor.cps, args["operations"], self.origin, self.frame))
             base_z = candidate[EDGES[self.base_edge]][:, 2]
             if np.ptp(base_z) > BASE_LEVEL_TOL:
                 raise ValueError(
@@ -173,14 +182,6 @@ class DesignSession:
             self.editor.apply_control_points(candidate)
             return {"revision": self.revision, "applied": True, "analysis_status": self.analysis_status(),
                     "note": "Control-cage deformation applied; structural performance has not been checked."}
-        if name == "add_control_points":
-            self.check_revision(args["expected_revision"])
-            if args["direction"] not in ("width", "height"):
-                raise ValueError("direction must be width or height")
-            self.editor.add_control_points(0 if args["direction"] == "width" else 1, args["per_span"])
-            return {"revision": self.revision, "grid_shape": list(self.editor.cps.shape[:2]),
-                    "note": "Surface shape unchanged, but control-point indices changed. "
-                            "Call get_surface_state before set_points or index-based edits."}
         if name == "undo_edit":
             self.check_revision(args["expected_revision"])
             if not self.editor.undo_stack:
@@ -202,7 +203,6 @@ class DesignSession:
             raise ValueError("mode must be fast or full")
         snapshot = clone_model(self.editor.model)
         params = dict(self.result.get("params", {})) if self.result else {}
-        params.update(getattr(self.editor, "param_overrides", {}))   # --param (editor.py)
         params["solver"] = self.editor.solver
         params["mortar_t"] = self.editor.mortar_t
         for opening in snapshot.openings:

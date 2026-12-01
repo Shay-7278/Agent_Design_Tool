@@ -145,7 +145,7 @@ PARAM_NAMES = (
     "min_contact", "min_balance", "max_iter", "move_step", "max_move",
     "min_step", "slide_step", "l1_stack", "nmax", "tmax", "amin", "cra_timeout", "solver",
     "qp_trust", "qp_max_iter", "max_rotation", "qp_smooth",
-    "end_tol", "end_overrun", "end_support", "end_max_cantilever", "corbel", "corbel_gap",
+    "end_tol", "end_overrun", "end_support", "end_max_cantilever", "corbel", "corbel_gap", "bond_shift",
 )
 SOLVERS = ("cra_penalty", "rbe")   # pc/params.py SOLVERS
 BRICK_H = 57.0     # pc/params.py default brickH [mm]

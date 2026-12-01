@@ -34,6 +34,17 @@ STATUS_COLORS = {
     "failed": "darkred",
 }
 MARKER_COLOR = "red"
+# What each colour means, in the order the GUI legend lists them.  A moved,
+# flagged or failed brick shows that status colour even if it is a cut piece.
+LEGEND = [
+    ("passed", "Passes the checks"),
+    ("custom", "Cut piece at a window jamb"),
+    ("moved", "Moved by the repair (passes)"),
+    ("flagged", "Flagged: L0 could not fix it"),
+    ("failed", "Failed: fails L0 or L1 at the end"),
+    ("lintel", "Lintel over the window"),
+]
+MARKER_LABEL = "Joint that needs tension or is over the stress limit"
 
 
 def load_result(path: str | Path) -> dict:

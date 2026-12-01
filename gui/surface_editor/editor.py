@@ -36,13 +36,10 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 import rhino3dm
-from vtkmodules.vtkCommonCore import vtkLogger
-
-# VTK logs warnings (e.g. camera view-up resets) to the console; keep errors only.
-vtkLogger.SetStderrVerbosity(vtkLogger.VERBOSITY_ERROR)
 
 from .model import NurbsModel
 from . import refit, wall_view
+from .topology import closed_u, weld_u
 
 AXIS_IDX = {"x": 0, "y": 1, "z": 2}
 L1_SOLVERS = ("rbe", "cra_penalty")  # pc/params.py SOLVERS; first = start value
@@ -56,36 +53,7 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-GUI_PARAMS = ("solver", "mortar_t")   # set with the GUI's own controls, not --param
-
-
-def parse_param_overrides(items: list[str]) -> dict:
-    """--param name=value overrides for the solver jobs the GUI starts, parsed
-    and checked by physics_check/pc/params.py parse_param_args (loaded by file
-    path, so the GUI does not need physics_check on sys.path).  Exits with a
-    message on a bad item."""
-    if not items:
-        return {}
-    import importlib.util
-    path = _project_root() / "physics_check" / "pc" / "params.py"
-    spec = importlib.util.spec_from_file_location("_pc_params", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    try:
-        out = mod.parse_param_args(items)
-    except ValueError as err:
-        raise SystemExit(str(err)) from None
-    owned = sorted(set(out) & set(GUI_PARAMS))
-    if owned:
-        raise SystemExit("set {} with the GUI controls, not --param".format(", ".join(owned)))
-    return out
-
-
 class SurfaceEditor:
-    # --param overrides, applied on top of the loaded result's params for
-    # every solve this editor starts (main(), ai_app.main())
-    param_overrides: dict = {}
-
     def __init__(
         self,
         path: str | Path | None = None,
@@ -334,7 +302,9 @@ class SurfaceEditor:
         self._gesture_active = False
 
     def _sync_scene(self) -> None:
-        """Push self.cps into model, surface mesh, control polygon and handles."""
+        """Push self.cps into model, surface mesh, control polygon and handles.
+        A closed ring (shelter) stays closed: its two seam columns are welded."""
+        self.cps = weld_u(self.model.control_points(), self.cps)
         self.model.set_control_points(self.cps)
         pts = self.model.evaluate(self.res, self.res)
         self.grid.points = pts.reshape(-1, 3, order=self.flat_order)
@@ -393,10 +363,15 @@ class SurfaceEditor:
             new = orig + axis * float(np.dot(new - orig, axis))
 
         delta = new - orig
+        ring = closed_u(self.cps)  # before the move opens the seam
         self.cps[i, j] = new
         if self.soft > 1e-3:
             ii, jj = np.meshgrid(np.arange(self.n), np.arange(self.m), indexing="ij")
-            d2 = (ii - i) ** 2 + (jj - j) ** 2
+            di = np.abs(ii - i)
+            if ring:
+                # round the ring: the last column is the first one again
+                di = np.minimum(di % (self.n - 1), (self.n - 1) - di % (self.n - 1))
+            d2 = di ** 2 + (jj - j) ** 2
             sigma = 0.4 + self.soft * 0.8  # tight: a 6x6 grid has no far CPs
             w = np.exp(-d2 / (2.0 * sigma**2))
             w[i, j] = 0.0  # center already moved
@@ -447,26 +422,6 @@ class SurfaceEditor:
         self._build_cage()
         self.plotter.render()
         self._status("handles shown" if self.handles_visible else "handles hidden (toggle again to edit by dragging)")
-
-    def add_control_points(self, direction: int, per_span: int) -> None:
-        """Insert knots along U (0) or V (1): more handles, identical surface."""
-        state = self._snapshot()
-        try:
-            self.model.insert_knots(direction, per_span)
-            if max(self.model.shape) > MAX_CPS:
-                raise ValueError(f"that would exceed {MAX_CPS} control points in one direction")
-        except Exception:
-            self.model._srf = rhino3dm.CommonObject.Decode(state["surface"])
-            raise
-        self._push_undo(state)
-        self.cps = self.model.control_points()
-        self.drag_index = None
-        self.last_event = 0.0
-        self._reset_scales()
-        self._build_cage()
-        self._sync_scene()
-        self.plotter.render()
-        self._status(f"control grid now {self.n} x {self.m}")
 
     def undo(self) -> None:
         if not self.undo_stack:
@@ -597,10 +552,7 @@ class SurfaceEditor:
         src = self._wall_result_path or wall_view.find_latest_result(_project_root())
         params = wall_view.load_result(src)["params"] if src is not None else {}
         source = Path(src).stem if src is not None else "solver defaults"
-        if self.param_overrides:
-            source += " + --param " + ", ".join(f"{k}={v}" for k, v in self.param_overrides.items())
-        return {**params, **self.param_overrides,
-                "solver": self.solver, "mortar_t": self.mortar_t}, source
+        return {**params, "solver": self.solver, "mortar_t": self.mortar_t}, source
 
     def toggle_solver(self) -> None:
         i = L1_SOLVERS.index(self.solver)
@@ -640,6 +592,16 @@ class SurfaceEditor:
         self.plotter.show()
 
 
+def startup_surface() -> Path | None:
+    """Surface opened when no path is given: the double-curved reference
+    surface (Reference Surface_1.3dm, as in physics_check3).  A design edited
+    from it starts from a shape the bond and checks are known to handle; a
+    flat start invites shapes that lean too far to solve.  None (no file) ->
+    a new flat wall."""
+    candidate = _project_root() / "Reference Surface_1.3dm"
+    return candidate if candidate.exists() else None
+
+
 def default_file() -> Path:
     here = Path(__file__).resolve().parent          # gui/surface_editor
     root = here.parent.parent                       # optionA_test/
@@ -657,7 +619,6 @@ def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     result_path: str | None = None
     surface_args: list[str] = []
-    param_args: list[str] = []
     it = iter(argv)
     for a in it:
         if a in ("-r", "--result"):
@@ -665,17 +626,10 @@ def main(argv: list[str] | None = None) -> None:
                 result_path = next(it)
             except StopIteration:
                 raise SystemExit("--result needs a path") from None
-        elif a in ("-p", "--param"):
-            try:
-                param_args.append(next(it))
-            except StopIteration:
-                raise SystemExit("--param needs name=value") from None
         else:
             surface_args.append(a)
-    overrides = parse_param_overrides(param_args)
-    path = Path(surface_args[0]) if surface_args else None
+    path = Path(surface_args[0]) if surface_args else startup_surface()
     editor = SurfaceEditor(path, result_path=result_path)
-    editor.param_overrides = overrides
     editor.show()
 
 

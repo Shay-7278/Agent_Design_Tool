@@ -46,7 +46,7 @@ def from_points(points):
     return surface
 
 
-def plane(width=3000., height=1500., nu=6, nv=6):
+def plane(width=2500., height=1500., nu=6, nv=6):
     counts(nu, nv)
     if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not np.isfinite(x) or not 100 <= x <= 100000 for x in (width, height)):
         raise ValueError("Width and height must be between 100 and 100,000 mm")
@@ -55,6 +55,51 @@ def plane(width=3000., height=1500., nu=6, nv=6):
     v = np.array([knots(nv)[i+1:i+4].mean() for i in range(nv)])
     x, z = np.meshgrid(width*u, height*v, indexing="ij")
     return from_points(np.stack([x, np.zeros_like(x), z], axis=-1))
+
+
+def cone(base_radius=1200., top_radius=900., height=1500., nu=13, nv=6):
+    """Closed shelter wall: a vertical cone (frustum) around the world Z axis,
+    base on z = 0.  U runs once round the ring (counter-clockwise from +X, the
+    seam), V up.  The first and last U columns of control points coincide, so
+    every horizontal section is a closed loop; the circle is a least-squares
+    cubic fit (endpoints exact), within a fraction of a mm on the default grid."""
+    counts(nu, nv)
+    if nu < 8:
+        raise ValueError("A closed shelter needs at least 8 control points round the ring")
+    for name, x in (("base_radius", base_radius), ("top_radius", top_radius), ("height", height)):
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not np.isfinite(x) or not 100 <= x <= 100000:
+            raise ValueError(f"{name} must be between 100 and 100,000 mm")
+    su = max(4*nu+1, 97)
+    angles = np.linspace(0, 2*np.pi, su)
+    ring = fit_axis(basis(nu, np.linspace(0, 1, su)), np.c_[np.cos(angles), np.sin(angles)])
+    ring[-1] = ring[0]
+    v = np.array([knots(nv)[i+1:i+4].mean() for i in range(nv)])
+    radius = base_radius+(top_radius-base_radius)*v
+    points = np.empty((nu, nv, 3))
+    points[..., :2] = ring[:, None, :]*radius[None, :, None]
+    points[..., 2] = height*v[None, :]
+    return from_points(points)
+
+
+def closed_u(cps, tol=1e-6):
+    """True when the first and last U columns coincide (a closed ring wall)."""
+    cps = np.asarray(cps)
+    scale = max(1., float(np.ptp(cps.reshape(-1, 3), axis=0).max()))
+    return bool(np.abs(cps[0]-cps[-1]).max() <= tol*scale)
+
+
+def weld_u(old, new):
+    """Keep a closed ring closed after an edit from old to new: where only one
+    of the two seam columns moved, the other follows it; where both moved,
+    they meet halfway."""
+    old, new = np.asarray(old), np.array(new, dtype=float)
+    if old.shape != new.shape or not closed_u(old):
+        return new
+    moved0 = np.abs(new[0]-old[0]).max(axis=-1) > 1e-9
+    moved1 = np.abs(new[-1]-old[-1]).max(axis=-1) > 1e-9
+    seam = np.where((moved1 & ~moved0)[:, None], new[-1], np.where((moved0 & ~moved1)[:, None], new[0], (new[0]+new[-1])/2))
+    new[0] = new[-1] = seam
+    return new
 
 
 def sample(surface, nu=65, nv=65):

@@ -74,6 +74,10 @@ DEFAULTS = {
     "corbel_gap": None,        # openings: widest gap the closing brick may span [mm];
                                # None -> (1 - min_contact) * brickL (its bearing (L - gap) >=
                                # min_contact * L)
+    "bond_shift": 25.0,        # window walls: the bond bricks nearest a course end (jamb, free wall
+                               # end, span over the opening) may sit off the joint below by up to
+                               # this [mm] (tapering over 3 bricks) so the end closes with whole
+                               # or half bricks; 0 = bond bricks stay centred on their joints
     "max_drop": 10,            # QP L0 repair: most bricks dropped per call where no position
                                # with enough contact exists (l0qp.py); 0 = never drop
     "stage_check": True,       # construction stages (stages.py): after L1, solve the wall after
@@ -148,7 +152,7 @@ def resolve_params(given):
               "max_head", "face_offset", "close_gap", "density", "mu", "f_t", "SF", "min_contact", "min_balance",
               "move_step", "min_step", "slide_step", "tmax", "amin", "cra_timeout", "qp_trust",
               "max_rotation", "qp_smooth", "end_tol", "end_overrun", "stage_f_t",
-              "stage_milp_time", "stage_fit_margin"):
+              "stage_milp_time", "stage_fit_margin", "bond_shift"):
         p[k] = float(p[k])
     for k in ("max_iter", "nmax", "qp_max_iter", "max_drop", "stage_max_tries"):
         p[k] = int(p[k])

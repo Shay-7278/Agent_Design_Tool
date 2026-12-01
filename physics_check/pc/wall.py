@@ -348,7 +348,7 @@ class Wall(object):
                 return m, pcs, sign * (e - tip_s)
         return 0, [], sign * (e - bond_edge(0))
 
-    def _bond_middle(self, k, ss, lo_h, hi_h, hj):
+    def _bond_middle(self, k, ss, lo_h, hi_h, hj, allow_remove=True):
         """Middle bricks of a bond course: ss = brick centres over the joints
         below (arc positions, sorted).  Returns (centres, change).
 
@@ -366,7 +366,12 @@ class Wall(object):
         Head joints are the real gaps between the brick footprints: chord
         bricks on a curve lose joint on the concave side, so each joint's
         arc-length limits are shifted by its measured loss (re-measured
-        after each solve)."""
+        after each solve).
+
+        allow_remove=False keeps every bond brick (change >= 0): a short run
+        whose joints are tight is spread instead (openings.py, where a run
+        ends at a jamb and removing a brick would centre the rest between
+        the joints below)."""
         L = self.L
         n0 = len(ss)
         if n0 < 2:
@@ -381,7 +386,7 @@ class Wall(object):
         c_mean = sum(losses) / len(losses)
         tot = sum(b - a - L for a, b in zip(ss, ss[1:]))
         best = None
-        for m in range(-(n0 - 2), n0 + 1):
+        for m in range(-(n0 - 2) if allow_remove else 0, n0 + 1):
             nj = n0 - 1 + m
             mean = (tot - m * L) / nj - c_mean          # mean footprint joint
             key = (mean < lo_h - 1e-9, abs(mean - hj))

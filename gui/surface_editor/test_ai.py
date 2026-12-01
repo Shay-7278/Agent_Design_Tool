@@ -126,12 +126,6 @@ class FakeEditor:
         self.model.set_control_points(self.cps)
         self.on_surface_changed()
 
-    def add_control_points(self, direction, per_span):
-        self.undo_stack.append(self.model.snapshot())
-        self.model.insert_knots(direction, per_span)
-        self.cps = self.model.control_points()
-        self.on_surface_changed()
-
     def undo(self):
         entry = self.undo_stack.pop()
         if isinstance(entry, np.ndarray):
@@ -188,23 +182,11 @@ class SessionTests(unittest.TestCase):
             with self.subTest(direction=direction, per_span=per_span), self.assertRaises(ValueError):
                 model.insert_knots(direction, per_span)
 
-    def test_add_control_points_tool_and_undo(self):
-        before = self.editor.cps.copy()
-        out = self.session.execute("add_control_points", {"expected_revision": 0, "direction": "width", "per_span": 3})
-        self.assertEqual(out["grid_shape"], [15, 6])
-        self.assertEqual(self.session.revision, 1)
-        self.assertEqual(self.session.state()["grid_shape"], [15, 6])
-        self.session.execute("edit_surface", {"expected_revision": 1, "operations": [
-            {"kind": "wave", "axis": "width", "amount_mm": 100, "cycles": 3, "fade_height": .3}]})
-        self.session.execute("undo_edit", {"expected_revision": 2})
-        self.session.execute("undo_edit", {"expected_revision": 3})
-        np.testing.assert_array_equal(self.editor.cps, before)
-        bad = [{"expected_revision": 0, "direction": "width", "per_span": 1},
-               {"expected_revision": 4, "direction": "depth", "per_span": 1},
-               {"expected_revision": 4, "direction": "width", "per_span": 9}]
-        for args in bad:
-            with self.subTest(args=args), self.assertRaises(ValueError):
-                self.session.execute("add_control_points", args)
+    def test_add_control_points_tool_removed(self):
+        # the GUI refines the grid only through Rebuild grid (rebuild_surface)
+        self.assertNotIn("add_control_points", {t["name"] for t in TOOLS})
+        with self.assertRaisesRegex(ValueError, "Unknown tool"):
+            self.session.execute("add_control_points", {"expected_revision": 0, "direction": "width", "per_span": 3})
         self.assertEqual(self.editor.cps.shape, (6, 6, 3))
 
     def test_manual_change_rejects_stale_ai(self):
@@ -352,6 +334,60 @@ class SolverIOTests(unittest.TestCase):
             refit.run_solver({}, d)
             refit.run_solver({}, d)
         self.assertNotEqual(paths[0], paths[1])
+
+
+class AiSettingsTests(unittest.TestCase):
+    """Remembered chat settings: key in the credential store, the rest in a
+    profile file; a fake keyring and a temporary APPDATA keep the real
+    Windows Credential Manager untouched."""
+
+    def setUp(self):
+        from . import ai_settings
+        self.s = ai_settings
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict("os.environ", {"APPDATA": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        store = {}
+
+        class FakeKeyring:
+            @staticmethod
+            def get_password(service, user): return store.get((service, user))
+            @staticmethod
+            def set_password(service, user, key): store[(service, user)] = key
+            @staticmethod
+            def delete_password(service, user): del store[(service, user)]
+        self.store = store
+        kr = patch.object(ai_settings, "_keyring", lambda: FakeKeyring)
+        kr.start()
+        self.addCleanup(kr.stop)
+
+    def test_remember_and_forget(self):
+        self.assertEqual(self.s.load(), {"provider": None, "providers": {}})
+        self.s.remember("Anthropic", "claude-opus-5-5", "https://api.anthropic.com")
+        self.assertTrue(self.s.set_key("Anthropic", "sk-test"))
+        self.assertEqual(self.s.get_key("Anthropic"), "sk-test")
+        data = self.s.load()
+        self.assertEqual(data["provider"], "Anthropic")
+        self.assertEqual(data["providers"]["Anthropic"]["model"], "claude-opus-5-5")
+        # the key never lands in the settings file, which sits outside the repo
+        text = self.s.settings_path().read_text(encoding="utf-8")
+        self.assertNotIn("sk-test", text)
+        self.assertTrue(str(self.s.settings_path()).startswith(self.tmp.name))
+        self.s.forget("Anthropic")
+        self.assertEqual(self.s.get_key("Anthropic"), "")
+        self.assertNotIn("Anthropic", self.s.load()["providers"])
+
+    def test_no_key_store_fails_soft(self):
+        with patch.object(self.s, "_keyring", lambda: None):
+            self.assertFalse(self.s.key_store_available())
+            self.assertFalse(self.s.set_key("OpenAI", "sk"))
+            self.assertEqual(self.s.get_key("OpenAI"), "")
+            self.s.forget("OpenAI")
+        self.s.settings_path().parent.mkdir(parents=True, exist_ok=True)
+        self.s.settings_path().write_text("not json", encoding="utf-8")
+        self.assertEqual(self.s.load(), {"provider": None, "providers": {}})
 
 
 if __name__ == "__main__":
