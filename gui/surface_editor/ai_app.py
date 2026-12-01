@@ -23,7 +23,7 @@ from .topology import closed_u
 from .providers import ENV_KEYS, URLS, Provider, ProviderConfig
 from .session import DesignSession, run_analysis
 from . import ai_settings
-from .wall_view import LEGEND, MARKER_COLOR, MARKER_LABEL, STATUS_COLORS
+from .wall_view import HOLD_COLOR, HOLD_LABEL, LEGEND, MARKER_COLOR, MARKER_LABEL, STATUS_COLORS
 from .navigation import UprightNavigation
 from .openings import geometry as opening_geometry, resized as resized_opening
 
@@ -137,6 +137,12 @@ class MainWindow(QtWidgets.QMainWindow):
         controls.addWidget(self.fast)
         controls.addWidget(self.full)
         layout.addLayout(controls)
+        self.show_holds = QtWidgets.QCheckBox("Highlight bricks to hold while building (H)")
+        self.show_holds.setChecked(True)
+        self.show_holds.setToolTip("Magenta: bricks the construction-stage check says need a robot arm "
+                                   "or prop until the courses above are laid; the label gives the stages "
+                                   "(courses laid) during which each is held.")
+        layout.addWidget(self.show_holds)
 
         self.chat = QtWidgets.QTextBrowser()
         self.chat.setOpenExternalLinks(False)
@@ -174,7 +180,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.plotter.set_background("#f4f7fa")
         # The embedded window supplies its own save/analyze controls.
         self.plotter.add_text("Right-drag: orbit · Shift+right-drag: pan · Wheel: zoom · Drag handles to edit\n"
-                              "Keys (click the 3D view first):  V: toggle wall · A: generate + analyze\n"
+                              "Keys (click the 3D view first):  V: toggle wall · H: bricks to hold · A: generate + analyze\n"
                               "X / Y / Z: lock drag to that axis · G: free drag · Ctrl+Z: undo · Ctrl+Y: redo",
                               name="help", position="upper_left", font_size=10, color="#243b53")
         toolbar = self.addToolBar("Design")
@@ -200,6 +206,9 @@ class MainWindow(QtWidgets.QMainWindow):
             shortcut.activated.connect(callback)
             self.geometry_shortcuts.append(shortcut)
         self.solver.currentTextChanged.connect(self._solver_changed)
+        self.show_holds.toggled.connect(self.editor.set_show_holds)
+        # the H key in the 3D view flips the same setting through the box, so they stay in step
+        self.editor.hold_key = lambda: self.show_holds.setChecked(not self.show_holds.isChecked())
         self.fast.clicked.connect(lambda: self.start_analysis("fast"))
         self.full.clicked.connect(lambda: self.start_analysis("full"))
         self.send.clicked.connect(self.send_message)
@@ -470,6 +479,7 @@ class MainWindow(QtWidgets.QMainWindow):
         dot = QtGui.QColor(MARKER_COLOR).name()
         rows += (f'<tr><td colspan="2"><span style="color:{dot}; font-weight:700;">&nbsp;&#9679;&nbsp;</span>'
                  f'&nbsp; {MARKER_LABEL}</td></tr>')
+        rows += f'<tr><td colspan="2">{swatch(HOLD_COLOR)}&nbsp; {HOLD_LABEL}</td></tr>'
         return f"<b>Brick colours</b><table cellspacing='1'>{rows}</table>"
 
     def _solver_changed(self, name):
