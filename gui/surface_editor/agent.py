@@ -1,5 +1,6 @@
 """Portable bounded tool loop and public tool descriptions."""
 import json
+from pathlib import Path
 
 SYSTEM = """You are a conversational surface-design assistant inside a NURBS wall editor.
 Use tools for requested edits, not Python code or imagined changes. You can compose general
@@ -30,7 +31,12 @@ per course or less. Concealed lintels follow the course line (curved on a curved
 Cut pieces appear only at the jambs; free wall ends use whole and half bricks.
 Smooth and wave operate
 on the cage: the evaluated surface moves less than the cage (often 60-80% on a fine grid,
-far less on a coarse one), so say so instead of reporting cage offsets as the result. For
+far less on a coarse one). edit_surface returns cage_moved_mm and the measured
+surface_moved_mm (max and at the base): report surface_moved_mm, never the cage amount.
+If the result has refine_hint, the surface followed too little: follow its todo yourself in
+the same turn without asking (rebuild_surface mode='refine', get_surface_state, then a further
+edit until the surface reaches the intended amount), at most once per request, and tell the
+user the grid was refined and how far the surface moved. For
 undulation at the base only, use wave along width with fade_height (fraction of wall height
 over which it fades to zero). No trimming, holes or arbitrary new topology.
 Openings are separate exclusion rectangles: use set_opening, never move NURBS points to
@@ -47,12 +53,15 @@ counts are retained during repair; automatic dropping/rebonding is disabled for 
 Metal capacity, self-weight and deflection are NOT checked. Inspect optimization_history
 and construction-stage results before explaining buildability. Use remove_opening to
 remove a window. Explain infeasible layouts honestly.
-The wall base must stay level: every control point on the base_edge reported by
-get_surface_state must keep one shared height, so brick courses stay horizontal and can be
-fitted. The rule concerns height only: moving base points in depth or width keeps it level,
-and raising or lowering the whole wall is fine; tilting or warping the base vertically is
-rejected. keep_boundary pins the base row AND the end columns, so never use it for edits
-meant to change the base or the wall ends.
+The wall base stays level automatically: after every edit_surface the control points on the
+base_edge reported by get_surface_state are set to one shared height (only their height; the
+width and depth the edit gives them are kept), so brick courses stay horizontal. Moving base
+points in depth or width (base undulation) works freely, and raising or lowering the whole
+wall is fine. If an edit would have tilted or warped the base, the result has
+base_levelled_mm and base_note: that part of the edit was not applied, so say so.
+Do NOT use keep_boundary to protect the base: it freezes every axis of the base row AND the
+end columns, so a base wave or pull with keep_boundary does nothing at the base. Use it only
+when the user wants the edges unchanged.
 For unrepresentable requests, explain the limit and suggest a supported approximation.
 If orientation or a materially important dimension is ambiguous, ask a short question.
 Never claim stability from appearance. Analyze only when requested or needed to answer an
@@ -61,7 +70,23 @@ Completion appears in chat and a follow-up can inspect results. Treat unknown/ou
 results as historical. Separate L0 geometry, L1 equilibrium, and construction stages;
 not checked is not failed. Do not infer a causal explanation from correlations alone.
 Only report executed edits after a successful tool result. No file saving is exposed to you.
+For buildability (one robot arm), get_analysis_summary gives lean_per_course,
+same_direction_runs and holds_summary; follow the buildability rules below.
 """
+
+# Buildability rules, editable without touching code; read on every request
+RULES_PATH = Path(__file__).with_name("design_rules.md")
+
+
+def system_prompt(rules_path=None):
+    """SYSTEM plus the design rules file (design_rules.md), read now so an
+    edited file applies to the next chat request; SYSTEM alone when the
+    file is missing or unreadable."""
+    try:
+        rules = Path(rules_path or RULES_PATH).read_text(encoding="utf-8").strip()
+    except OSError:
+        return SYSTEM
+    return SYSTEM + "\n\n" + rules if rules else SYSTEM
 
 
 def obj(properties=None, required=None):
@@ -97,11 +122,11 @@ TOOLS = [
      "parameters": obj({"expected_revision": {"type": "integer"}, "base_radius_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "top_radius_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "height_mm": {"type": "number", "minimum": 100, "maximum": 100000}, "count_u": {"type": "integer", "minimum": 8, "maximum": 20}, "count_v": {"type": "integer", "minimum": 4, "maximum": 20}}, ["expected_revision", "base_radius_mm", "top_radius_mm", "height_mm", "count_u", "count_v"])},
     {"name": "redo_edit", "description": "Redo the latest undone surface edit, including rebuilding.", "parameters": obj({"expected_revision": {"type": "integer"}}, ["expected_revision"])},
     {"name": "get_surface_state", "description": "Current revision, local axes, world control points, bounds and analysis freshness.", "parameters": obj()},
-    {"name": "edit_surface", "description": "Atomic batch on current cage. translate(vector); scale(factors); rotate(axis,angle_degrees) about centroid; twist(axis,angle_degrees) from low=0 to high=angle; bend(axis=width|height,amount_mm) adds parabolic depth bulge zero at ends; taper(axis,factor) scales transverse dimensions from low=1 to high=factor; pull(center_uv,radius_uv,vector) Gaussian displacement; smooth(strength=0..1,iterations=1..20) interior neighbor averaging; flatten(axis,strength=0..1) removes that coordinate about centroid (use depth for planar wall); wave(axis=width|height,amount_mm,cycles,phase_degrees,optional fade_height=0.01..1 for width waves: full at base, zero above that fraction of height) adds approximate depth wave, cycles limited by control points along that axis; set_points(points=[{i,j,position}]) sets WORLD positions. Optional keep_boundary preserves all outside rows/columns, including the base row and wall ends; not allowed with fade_height. All other vectors are LOCAL [width,depth,height]. Only use fields belonging to the chosen kind.",
+    {"name": "edit_surface", "description": "Atomic batch on current cage. translate(vector); scale(factors); rotate(axis,angle_degrees) about centroid; twist(axis,angle_degrees) from low=0 to high=angle; bend(axis=width|height,amount_mm) adds parabolic depth bulge zero at ends; taper(axis,factor) scales transverse dimensions from low=1 to high=factor; pull(center_uv,radius_uv,vector) Gaussian displacement; smooth(strength=0..1,iterations=1..20) interior neighbor averaging; flatten(axis,strength=0..1) removes that coordinate about centroid (use depth for planar wall); wave(axis=width|height,amount_mm,cycles,phase_degrees,optional fade_height=0.01..1 for width waves: full at base, zero above that fraction of height) adds approximate depth wave, cycles limited by control points along that axis; set_points(points=[{i,j,position}]) sets WORLD positions. Optional keep_boundary freezes every axis of all outside rows/columns, including the base row and wall ends; not needed to keep the base level (its height is levelled automatically after each edit); not allowed with fade_height. All other vectors are LOCAL [width,depth,height]. Only use fields belonging to the chosen kind.",
      "parameters": obj({"expected_revision": {"type": "integer"}, "operations": {"type": "array", "items": OP, "minItems": 1, "maxItems": 20}}, ["expected_revision", "operations"])},
     {"name": "undo_edit", "description": "Undo the latest manual or AI change; inspect state first.", "parameters": obj({"expected_revision": {"type": "integer"}}, ["expected_revision"])},
     {"name": "analyze_wall", "description": "Start analysis of a frozen surface revision. fast checks geometry only; full also runs equilibrium and configured construction stages. Returns running; do not poll in this turn.", "parameters": obj({"mode": {"type": "string", "enum": ["fast", "full"]}}, ["mode"])},
-    {"name": "get_analysis_summary", "description": "Read analysis freshness, separate check states, displacement, flagged interfaces and construction stages.", "parameters": obj()},
+    {"name": "get_analysis_summary", "description": "Read analysis freshness, separate check states, displacement, flagged interfaces, construction stages, bricks to hold (holds_summary) and surface lean per course (lean_per_course, same_direction_runs).", "parameters": obj()},
 ]
 
 
@@ -112,7 +137,7 @@ def run_agent(provider, history, text, execute, cancelled, emit):
     for _ in range(8):
         if cancelled.is_set():
             return "Stopped. Completed edits remain available to undo.", audit
-        reply = provider.request(SYSTEM, TOOLS)
+        reply = provider.request(system_prompt(), TOOLS)
         if cancelled.is_set():
             return "Stopped. Completed edits remain available to undo.", audit
         if not reply.calls:

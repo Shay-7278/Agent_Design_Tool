@@ -19,6 +19,66 @@ BASE_LEVEL_TOL = 0.5  # mm
 EDGES = {"j=0": (slice(None), 0), "j=last": (slice(None), -1), "i=0": (0, slice(None)), "i=last": (-1, slice(None))}
 
 
+MAX_GRID = 20        # rebuild_surface limit per direction
+FOLLOW_MIN = 0.5     # the surface should move at least this share of the cage move ...
+CAGE_MIN = 2.0       # ... once the cage moves more than this [mm]; else refine_hint
+RESPONSE_RES = 30    # evaluation grid for measuring the surface move
+
+
+def surface_response(cps_before, cps_after, model_before, model_after, base_edge):
+    """How far an edit really moved the surface, for the agent: the control
+    cage moves more than the evaluated surface, far more on a coarse grid.
+
+    Returns {cage_moved_mm, surface_moved_mm {max, base}, follow (surface /
+    cage)} and, when the surface followed less than FOLLOW_MIN of a cage move
+    above CAGE_MIN, refine_hint: the current counts, suggested counts (up to
+    MAX_GRID) and what to do (refine, re-read the state, top up the edit)."""
+    cage = float(np.abs(np.asarray(cps_after) - np.asarray(cps_before)).max())
+    a = model_before.evaluate(RESPONSE_RES, RESPONSE_RES)
+    b = model_after.evaluate(RESPONSE_RES, RESPONSE_RES)
+    d = np.linalg.norm(b - a, axis=-1)
+    surf = float(d.max())
+    base = float(d[EDGES[base_edge]].max())
+    follow = surf / cage if cage > 1e-9 else 1.0
+    out = {"cage_moved_mm": round(cage, 1),
+           "surface_moved_mm": {"max": round(surf, 1), "base": round(base, 1)},
+           "follow": round(follow, 2)}
+    if cage > CAGE_MIN and follow < FOLLOW_MIN:
+        n, m = np.asarray(cps_before).shape[:2]
+        want = (min(MAX_GRID, 2 * n - 1), min(MAX_GRID, 2 * m - 1))
+        if (n, m) == (MAX_GRID, MAX_GRID):
+            todo = ("The grid is already at the maximum; increase the edit amount instead so the "
+                    "surface reaches the intended change.")
+        else:
+            todo = (f"Refine the grid yourself, without asking: rebuild_surface mode='refine' "
+                    f"(shape kept) towards count_u={want[0]}, count_v={want[1]} (refine only the "
+                    "direction the change varies along if that is enough: width/u for a base "
+                    "undulation), then get_surface_state (indices change), then apply a further "
+                    "edit so the SURFACE reaches the intended amount. Refine at most once per "
+                    "request; report surface_moved_mm, not the cage amount.")
+        out["refine_hint"] = {"grid": [int(n), int(m)], "suggested": list(want),
+                              "reason": f"the surface moved only {surf:.1f} mm for a {cage:.1f} mm cage "
+                                        f"move ({100 * follow:.0f}%)", "todo": todo}
+    return out
+
+
+def level_base(before, after, edge):
+    """Keep the wall base level after an edit, locking only its height.
+
+    edge indexes the base control-point row (EDGES).  The base points keep
+    the width and depth the edit gave them; their heights are set to one
+    level: the old level plus the edit's mean height shift there, so moving
+    the whole wall up or down still works but nothing can tilt or warp the
+    base.  Returns (control points, how far apart in height the edit would
+    have left the base points [mm])."""
+    out = np.array(after, dtype=float, copy=True)
+    z_new = out[edge][:, 2]
+    spread = float(np.ptp(z_new))
+    if spread > 0.0:
+        out[edge + (2,)] = float(np.mean(z_new))    # old level + the edit's mean shift
+    return out, spread
+
+
 def surface_hash(model):
     s = model._srf
     data = {"points": model.control_points().tolist(), "weights": model.weights().tolist(),
@@ -168,20 +228,22 @@ class DesignSession:
         if name == "edit_surface":
             self.check_revision(args["expected_revision"])
             candidate = weld_u(self.editor.cps, apply_operations(self.editor.cps, args["operations"], self.origin, self.frame))
-            base_z = candidate[EDGES[self.base_edge]][:, 2]
-            if np.ptp(base_z) > BASE_LEVEL_TOL:
-                raise ValueError(
-                    f"Edit rejected: the wall base (control points with {self.base_edge}) must stay level so "
-                    f"brick courses can be fitted, but this edit leaves them spanning {np.ptp(base_z):.1f} mm in "
-                    "height. Nothing was changed. Keep the base row at one height, e.g. use keep_boundary, "
-                    "or set_points to give every base point the same z.")
+            candidate, levelled = level_base(self.editor.cps, candidate, EDGES[self.base_edge])
             check = clone_model(self.editor.model)
             check.set_control_points(candidate)
             if not check._srf.IsValid or not np.isfinite(check.evaluate(15, 15)).all():
                 raise ValueError("Edit produced invalid surface geometry")
+            moved = surface_response(self.editor.cps, candidate, self.editor.model, check, self.base_edge)
             self.editor.apply_control_points(candidate)
-            return {"revision": self.revision, "applied": True, "analysis_status": self.analysis_status(),
-                    "note": "Control-cage deformation applied; structural performance has not been checked."}
+            out = {"revision": self.revision, "applied": True, "analysis_status": self.analysis_status(),
+                   "note": "Control-cage deformation applied; structural performance has not been checked.",
+                   **moved}
+            if levelled > BASE_LEVEL_TOL:
+                out["base_levelled_mm"] = round(levelled, 1)
+                out["base_note"] = (f"The edit would have left the base control points {levelled:.1f} mm apart "
+                                    "in height; their heights were set back to one level (width and depth "
+                                    "moves kept), so the part of the edit that tilted the base was not applied.")
+            return out
         if name == "undo_edit":
             self.check_revision(args["expected_revision"])
             if not self.editor.undo_stack:
@@ -256,9 +318,76 @@ class DesignSession:
                     "failed_interface_count": sum(bool(i.get("fails")) for i in interfaces),
                     "problem_interfaces": [i for i in interfaces if i.get("fails") or i.get("tensioned")][:20],
                     "construction": stages if stages is not None else {"state": "not checked"},
+                    "holds_summary": holds_summary(r),
+                    **lean_summary(r.get("course_lean"), r.get("surface_lean")),
                     "log_tail": r.get("log", [])[-12:],
                     "interpretation": "overall_solver_ok does not include construction stages. Fast mode does not check equilibrium. Results apply only to the captured geometry and assumptions."})
         return out
+
+
+RUN_MIN_LEAN = 5.0   # mm: a course leaning less than this does not continue or start a run
+RUN_TOP = 5          # same_direction_runs listed, largest |total| first
+
+
+def lean_summary(lean, surface=None):
+    """Per-course lean for the agent's buildability rules (design_rules.md).
+
+    lean: the result's "course_lean", the lean of the fitted course lines
+    (what is built); surface: its "surface_lean", the surface's own lean
+    (what was drawn; it can lean further, the fit clamps each step to
+    max_overhang).  Solver convention: index = course, 0 for course 0, mm,
+    + = to the right of the course below's direction.
+
+    lean_per_course: [{course, height_fraction (course centre / wall height),
+    lean_mm and accumulated_mm (built, signed running sum from the base),
+    surface_lean_mm}].
+    same_direction_runs (built lean): runs of >= 2 consecutive courses leaning
+    the same way by more than RUN_MIN_LEAN, {courses [a, b], total_mm,
+    height_fraction [fa, fb]}, largest |total| first.  Empty dict when the
+    result has no lean (results from before this field)."""
+    if not lean:
+        return {}
+    n = len(lean)
+    frac = [round((k + 0.5) / n, 3) for k in range(n)]
+    per, acc = [], 0.0
+    for k, v in enumerate(lean):
+        acc += v if k else 0.0
+        row = {"course": k, "height_fraction": frac[k], "lean_mm": round(v, 1),
+               "accumulated_mm": round(acc, 1)}
+        if surface and k < len(surface):
+            row["surface_lean_mm"] = round(surface[k], 1)
+        per.append(row)
+    runs, start = [], None
+    for k in range(1, n + 1):
+        v = lean[k] if k < n else 0.0
+        sign = (v > RUN_MIN_LEAN) - (v < -RUN_MIN_LEAN)
+        if start is not None and sign != start[1]:
+            a, b = start[0], k - 1
+            if b > a:
+                runs.append({"courses": [a, b], "total_mm": round(sum(lean[a:b + 1]), 1),
+                             "height_fraction": [frac[a], frac[b]]})
+            start = None
+        if start is None and sign:
+            start = (k, sign)
+    runs.sort(key=lambda r: -abs(r["total_mm"]))
+    return {"lean_per_course": per, "same_direction_runs": runs[:RUN_TOP],
+            "lean_note": "lean_mm / runs: the built course lines; surface_lean_mm: the drawn "
+                         "surface (the fit clamps each step to max_overhang, so the built wall lags "
+                         "a surface that leans further). Lean sign is relative to each course's "
+                         "direction, not a world axis: check which way that is against the "
+                         "control-point depth in get_surface_state before proposing an edit"}
+
+
+def holds_summary(result):
+    """Bricks to hold while building (construction stages), compactly:
+    {max_arms, bricks: [{brick "course/index", stages "16-17, 22-end"}]}, or
+    None when the construction stages were not checked."""
+    stages = result.get("stages")
+    if not stages:
+        return None
+    return {"max_arms": stages.get("max_arms", 0),
+            "bricks": [{"brick": f"{b['course']}/{b['index']}", "stages": s}
+                       for b, s in wall_view.held_bricks(result)]}
 
 
 def run_analysis(snapshot, params, meta, results_dir):

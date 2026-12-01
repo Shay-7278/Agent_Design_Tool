@@ -575,7 +575,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.report_opening(r)
         elif record["tool"] in ("edit_surface", "undo_edit", "redo_edit",
                                 "rebuild_surface", "new_flat_surface", "new_shelter_surface", "remove_opening"):
-            self.append("Tool · " + record["tool"], f"Completed. Surface revision {r['revision']}.")
+            moved = r.get("surface_moved_mm")
+            self.append("Tool · " + record["tool"], f"Completed. Surface revision {r['revision']}."
+                        + (f" Surface moved up to {moved['max']:.0f} mm (base {moved['base']:.0f} mm)"
+                           f" for a {r['cage_moved_mm']:.0f} mm control-point move." if moved else "")
+                        + (f" Weak response ({r['refine_hint']['reason']}): refining the grid is suggested."
+                           if r.get("refine_hint") else "")
+                        + (f" Base kept level: {r['base_note']}" if r.get("base_note") else ""))
         else:
             self.statusBar().showMessage("AI used " + record["tool"])
 

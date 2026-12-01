@@ -1154,7 +1154,7 @@ def run_opening_check(job, use_cra=True):
         # the single-brick L0 repair cannot do.
         sections = [(s["points"], s.get("closed", False)) for s in job["sections"]]
         paths, _counts, _joints, info = fit_sections(sections, p)
-        log_fit(paths, info, p, result["log"])
+        result.update(log_fit(paths, info, p, result["log"]))
         wall = OpeningWall(paths, float(job.get("z_base", 0)), p, job["openings"])
         result["openings"] = wall.openings
         result["boundary_adjustments"] = wall.boundary_adjustments

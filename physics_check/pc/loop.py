@@ -58,7 +58,7 @@ def run_check(job, use_cra=True):
             log.append("course(s) closed over an open course or open over a closed one "
                        "(top or bottom of an opening); their lines follow the surface, not "
                        "the course below: " + " ".join(str(k) for k in info["switched"]))
-        log_fit(paths, info, p, log)
+        result.update(log_fit(paths, info, p, log))
     except FitError as err:
         result.update({"ok": False, "fatal": str(err), "log": log + [str(err)], "frames": [],
                        "bricks": []})
@@ -203,7 +203,13 @@ def run_check(job, use_cra=True):
 
 def log_fit(paths, info, p, log):
     """Log the surface lean and how far fit_sections moved the course lines
-    (shared by run_check and openings.run_opening_check)."""
+    (shared by run_check and openings.run_opening_check).  Returns
+    {"surface_lean": the surface's own lean per course, "course_lean": the
+    lean of the fitted course lines (what is built: each step clamped to
+    max_overhang, so it lags a surface that leans further)} [mm]
+    (fit.surface_lean: index = course, 0 for course 0; signed, + = to the
+    right of the course below's direction), merged into the result for the
+    GUI agent."""
     lean, need = surface_lean(info["surface"], p["max_overhang"])
     log.append("surface lean per course, max sideways offset from the course below [mm, signed]: "
                + " ".join("{:+.0f}".format(v) for v in lean[1:]))
@@ -236,6 +242,9 @@ def log_fit(paths, info, p, log):
                            "{} ({:.0f} mm)".format(k, info["trims"][k]) for k in moved
                            if info["trims"][k] > 0.5)
                        if any(info["trims"][k] > 0.5 for k in moved) else ""))
+    built, _need = surface_lean(paths, p["max_overhang"])
+    return {"surface_lean": [round(v, 1) for v in lean],
+            "course_lean": [round(v, 1) for v in built]}
 
 
 def _finite(v):

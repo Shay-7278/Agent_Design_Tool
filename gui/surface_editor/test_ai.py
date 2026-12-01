@@ -11,8 +11,8 @@ import numpy as np
 
 from .operations import apply_operations, local_frame
 from .providers import Provider, ProviderConfig, Reply, ToolCall
-from .agent import run_agent, TOOLS
-from .session import DesignSession, clone_model, surface_hash, run_analysis
+from .agent import run_agent, system_prompt, SYSTEM, RULES_PATH, TOOLS
+from .session import DesignSession, clone_model, surface_hash, run_analysis, lean_summary, holds_summary
 from .model import NurbsModel
 from . import refit
 from . import wall_view
@@ -157,17 +157,56 @@ class SessionTests(unittest.TestCase):
         np.testing.assert_allclose(self.editor.cps, before)
         self.assertEqual(self.session.revision, 2)
 
-    def test_base_must_stay_level(self):
+    def test_base_height_is_levelled_other_axes_free(self):
         self.assertEqual(self.session.state()["base_edge"], "j=0")
         before = self.editor.cps.copy()
-        with self.assertRaisesRegex(ValueError, "base .* must stay level"):
-            self.session.execute("edit_surface", {"expected_revision": 0,
-                "operations": [{"kind": "rotate", "axis": "depth", "angle_degrees": 5}]})
-        np.testing.assert_array_equal(self.editor.cps, before)
-        self.assertEqual(self.session.revision, 0)
-        self.session.execute("edit_surface", {"expected_revision": 0,
-            "operations": [{"kind": "translate", "vector": [0, 0, 100]}]})
+        # a tilt of the base is applied with the base heights set back to one level
+        r = self.session.execute("edit_surface", {"expected_revision": 0,
+            "operations": [{"kind": "rotate", "axis": "depth", "angle_degrees": 5}]})
         self.assertEqual(self.session.revision, 1)
+        self.assertGreater(r["base_levelled_mm"], 10)
+        self.assertIn("not applied", r["base_note"])
+        base = self.editor.cps[:, 0]
+        self.assertLess(np.ptp(base[:, 2]), 1e-9)
+        # the level follows the edit's mean height shift (a rotation about the centre lifts the
+        # base corners a little), not the tilt
+        self.assertLess(abs(base[:, 2].mean() - before[:, 0, 2].mean()), 5.0)
+        self.assertGreater(np.abs(base[:, 0] - before[:, 0, 0]).max(), 1.0)   # width move kept
+        # raising the whole wall still works and needs no levelling
+        level = base[:, 2].mean()
+        r = self.session.execute("edit_surface", {"expected_revision": 1,
+            "operations": [{"kind": "translate", "vector": [0, 0, 100]}]})
+        self.assertNotIn("base_levelled_mm", r)
+        self.assertAlmostEqual(self.editor.cps[:, 0, 2].mean(), level + 100, places=6)
+
+    def test_weak_surface_response_asks_for_refining(self):
+        # a 2-cycle base wave on the coarse reference grid moves the surface far less than the cage
+        n, m = self.editor.cps.shape[:2]
+        r = self.session.execute("edit_surface", {"expected_revision": 0,
+            "operations": [{"kind": "wave", "axis": "width", "amount_mm": 40, "cycles": 2,
+                            "fade_height": 0.3}]})
+        self.assertGreater(r["cage_moved_mm"], 30)
+        self.assertLess(r["surface_moved_mm"]["base"], 0.5 * r["cage_moved_mm"])
+        hint = r["refine_hint"]
+        self.assertEqual(hint["grid"], [n, m])
+        self.assertEqual(hint["suggested"], [min(20, 2 * n - 1), min(20, 2 * m - 1)])
+        self.assertIn("rebuild_surface mode='refine'", hint["todo"])
+        # a rigid move: the surface follows the cage exactly, no hint
+        r = self.session.execute("edit_surface", {"expected_revision": 1,
+            "operations": [{"kind": "translate", "vector": [0, 50, 0]}]})
+        self.assertNotIn("refine_hint", r)
+        self.assertAlmostEqual(r["follow"], 1.0, places=2)
+        self.assertAlmostEqual(r["surface_moved_mm"]["max"], 50.0, places=0)
+
+    def test_base_undulation_moves_the_base_in_depth(self):
+        before = self.editor.cps.copy()
+        r = self.session.execute("edit_surface", {"expected_revision": 0,
+            "operations": [{"kind": "wave", "axis": "width", "amount_mm": 40, "cycles": 1,
+                            "fade_height": 0.4}]})
+        self.assertNotIn("base_levelled_mm", r)
+        base = self.editor.cps[:, 0]
+        self.assertGreater(np.abs(base[:, 1] - before[:, 0, 1]).max(), 25)    # depth moved
+        np.testing.assert_allclose(base[:, 2], before[:, 0, 2])               # height kept
 
     def test_insert_knots_keeps_shape(self):
         model = self.editor.model
@@ -313,6 +352,58 @@ class AgentTests(unittest.TestCase):
         answer, audit = run_agent(Fake(), [], "edit", None, event, None)
         self.assertIn("Stopped", answer)
         self.assertEqual(audit, [])
+
+
+class DesignRulesTests(unittest.TestCase):
+    def test_rules_file_is_in_the_system_prompt(self):
+        prompt = system_prompt()
+        self.assertTrue(prompt.startswith(SYSTEM))
+        self.assertIn("Buildability rules (one robot arm)", prompt)
+        self.assertTrue(RULES_PATH.is_file())
+
+    def test_edited_rules_apply_without_reload_and_missing_file_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = Path(tmp) / "rules.md"
+            rules.write_text("RULE A", encoding="utf-8")
+            self.assertTrue(system_prompt(rules).endswith("RULE A"))
+            rules.write_text("RULE B", encoding="utf-8")
+            self.assertTrue(system_prompt(rules).endswith("RULE B"))
+            self.assertEqual(system_prompt(Path(tmp) / "missing.md"), SYSTEM)
+
+    def test_agent_sends_the_rules(self):
+        class Fake:
+            def start(self, history): pass
+            def request(self, system, tools):
+                self.system = system
+                return Reply("ok", [], [])
+        provider = Fake()
+        run_agent(provider, [], "hi", None, threading.Event(), None)
+        self.assertIn("Buildability rules", provider.system)
+
+    def test_lean_summary_accumulates_and_finds_runs(self):
+        lean = [0, 10, -30, -40, -50, 3, 20, 25, -2]
+        out = lean_summary(lean)
+        per = out["lean_per_course"]
+        self.assertEqual([c["accumulated_mm"] for c in per], [0, 10, -20, -60, -110, -107, -87, -62, -64])
+        self.assertAlmostEqual(per[0]["height_fraction"], 0.5 / 9, places=3)
+        runs = out["same_direction_runs"]
+        self.assertEqual(runs[0], {"courses": [2, 4], "total_mm": -120, "height_fraction": [0.278, 0.5]})
+        self.assertEqual(runs[1]["courses"], [6, 7])
+        self.assertEqual(len(runs), 2)            # course 1 alone and course 5 (< 5 mm) are no runs
+        self.assertNotIn("surface_lean_mm", per[1])
+        surf = lean_summary(lean, [0, 40, -90, -80, -60, 5, 30, 50, -2])["lean_per_course"]
+        self.assertEqual(surf[2]["surface_lean_mm"], -90)
+        self.assertEqual(surf[2]["lean_mm"], -30)         # runs and sums stay on the built lean
+        self.assertEqual(lean_summary(None), {})
+
+    def test_holds_summary(self):
+        result = {"bricks": [{"course": 19, "index": 7}, {"course": 5, "index": 1}],
+                  "stages": {"max_arms": 2, "holds": [{"brick": [19, 7], "from": 22, "to": None},
+                                                      {"brick": [5, 1], "from": 16, "to": 17},
+                                                      {"brick": [5, 1], "from": 20, "to": None}]}}
+        self.assertEqual(holds_summary(result), {"max_arms": 2, "bricks": [
+            {"brick": "5/1", "stages": "16-17, 20-end"}, {"brick": "19/7", "stages": "22-end"}]})
+        self.assertIsNone(holds_summary({"bricks": []}))
 
 
 class SolverIOTests(unittest.TestCase):
